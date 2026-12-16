@@ -1,6 +1,6 @@
 ---
-# Dependabot opens one grouped PR per ecosystem (all its version updates
-# together), rather than a PR per dependency.
+# Dependabot groups each ecosystem's version updates into one PR, rather than a PR
+# per dependency (Go module major updates excepted, below).
 version: 2
 updates:
   - package-ecosystem: "github-actions"
@@ -21,6 +21,10 @@ updates:
       go-modules:
         patterns:
           - "*"
+        # Major updates still get a PR each, since they usually need code changes.
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

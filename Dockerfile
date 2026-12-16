@@ -1,7 +1,8 @@
 # Dockerfile for building the containerized poller_exporter.
 # Builds on the host platform and cross-compiles for the target, so multi-arch
-# builds don't run the Go toolchain under emulation.
-FROM --platform=$BUILDPLATFORM golang:1.27 AS build
+# builds don't run the Go toolchain under emulation. The image is Docker Hub's
+# golang, through mirror.gcr.io, as Docker Hub rate-limits CI's anonymous pulls.
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27 AS build
 
 ARG TARGETOS
 ARG TARGETARCH
