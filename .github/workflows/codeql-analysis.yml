@@ -37,12 +37,13 @@ jobs:
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
-          # Autobuild doesn't know about mage - build with the project's own build instead.
           build-mode: manual
           # queries: security-extended,security-and-quality
 
+      # CodeQL only needs the packages compiled, and doesn't see the compile
+      # when mage runs it as a child process, so build with go directly.
       - name: Build
-        run: go run mage.go binary
+        run: go build ./...
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
