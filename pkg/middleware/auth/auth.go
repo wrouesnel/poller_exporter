@@ -72,10 +72,11 @@ func SetupAuthHandler(config *config.AuthConfig, next http.Handler) (http.Handle
 	return func(w http.ResponseWriter, r *http.Request) {
 		l.Debug("Authentication Middleware")
 		user, err := strategy.Authenticate(r.Context(), r)
-
-		switch {
-		case errors.Is(err, ErrInvalidUser), errors.Is(err, ErrInvalidCredentials):
+		// Any failure, including missing credentials, is a 401: the union
+		// strategy wraps its strategies' errors, and returns no user with them.
+		if err != nil || user == nil {
 			l.Debug("Authentication Failed", zap.Error(err))
+			w.Header().Set("WWW-Authenticate", `Basic realm="poller_exporter", charset="UTF-8"`)
 			code := http.StatusUnauthorized
 			http.Error(w, http.StatusText(code), code)
 			return
