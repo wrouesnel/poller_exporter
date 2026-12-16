@@ -8,15 +8,12 @@ import (
 	"encoding/json"
 	"html/template"
 	"io/fs"
-	"io/ioutil"
-	"math/rand"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/samber/lo"
 	"github.com/wrouesnel/multihttp" //nolint: typecheck
@@ -25,6 +22,7 @@ import (
 	"github.com/wrouesnel/poller_exporter/pkg/config"
 	"github.com/wrouesnel/poller_exporter/pkg/middleware/auth"
 	"github.com/wrouesnel/poller_exporter/pkg/pollers"
+	"github.com/wrouesnel/poller_exporter/version"
 
 	"github.com/alecthomas/kong"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -37,20 +35,18 @@ import (
 	"go.uber.org/zap"
 )
 
-var Version = "0.0.0" //nolint:gochecknoglobals
-
 //nolint:gochecknoglobals
 var CLI struct {
 	Version   kong.VersionFlag `help:"Show version number"`
-	LogLevel  string           `help:"Logging Level" enum:"debug,info,warning,error" default:"info"`
-	LogFormat string           `help:"Logging format" enum:"console,json" default:"console"`
+	LogLevel  string           `default:"info"             enum:"debug,info,warning,error" help:"Logging Level"`
+	LogFormat string           `default:"console"          enum:"console,json"             help:"Logging format"`
 
 	//Web struct {
 	//	TelemetryPath     string        `help:"Path under which to expose metrics" default:"/metrics"`
 	//	ListenAddress     string        `help:"Address on which to expose metrics and web interface" default:":9115"`
 	//	ReadHeaderTimeout time.Duration `help:"Timeout for header read to the server" default:"1s"`
 	//} `embed:"" prefix:"web."`
-	Config string `help:"File to load poller config from" default:"poller_exporter.yml"`
+	Config string `default:"poller_exporter.yml" help:"File to load poller config from"`
 
 	//Collector struct {
 	//	Icmp   struct {
@@ -76,7 +72,7 @@ func MustCompile(filename string) *template.Template {
 //nolint:funlen,cyclop
 func main() {
 	vars := kong.Vars{}
-	vars["version"] = Version
+	vars["version"] = version.Version
 	kongParser, err := kong.New(&CLI, vars)
 	if err != nil {
 		panic(err)
@@ -113,11 +109,8 @@ func main() {
 
 	appLog := log.With(zap.String("config_file", CLI.Config))
 
-	appLog.Debug("Initialize random number generator (used to randomize check frequency)")
-	rand.Seed(time.Now().Unix())
-
 	log.Info("Parsing configuration")
-	configBytes, err := ioutil.ReadFile(CLI.Config)
+	configBytes, err := os.ReadFile(CLI.Config)
 	if err != nil {
 		log.Fatal("Error loading config", zap.Error(err))
 	}
@@ -170,7 +163,7 @@ func main() {
 			DisplayConfig string
 			Hosts         *[]*pollers.Host
 		}{
-			Version:       Version,
+			Version:       version.Version,
 			DisplayConfig: sanitizedCfg,
 			Hosts:         &monitoredHosts,
 		}

@@ -5,7 +5,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"fmt"
-	"io/ioutil"
 	"net"
 	"net/http"
 	"net/url"
@@ -183,7 +182,7 @@ type Regexp struct {
 
 // MarshalText implements the encoding.TextMarshaler interface.
 func (r *Regexp) MarshalText() ([]byte, error) {
-	return []byte(r.Regexp.String()), nil
+	return []byte(r.String()), nil
 }
 
 // UnmarshalText implements the encoding.TextUnmarshaler interface.
@@ -321,7 +320,7 @@ func (t *TLSCertificateMap) MapStructureDecode(input interface{}) error {
 		itemSample := ""
 		if _, err := os.Stat(entry); err == nil {
 			// Is a file
-			pem, err = ioutil.ReadFile(entry)
+			pem, err = os.ReadFile(entry)
 			if err != nil {
 				return errors.Wrapf(err, "could not read certificate file: %s", entry)
 			}
@@ -423,7 +422,7 @@ func (t *TLSCertificatePool) MapStructureDecode(input interface{}) error {
 			continue
 		} else if _, err := os.Stat(entry); err == nil {
 			// Is a file
-			pem, err = ioutil.ReadFile(entry)
+			pem, err = os.ReadFile(entry)
 			if err != nil {
 				return errors.Wrapf(err, "could not read certificate file: %s", entry)
 			}
@@ -436,7 +435,7 @@ func (t *TLSCertificatePool) MapStructureDecode(input interface{}) error {
 				itemSample = entry[:TLSCertificatePoolMaxNonFileEntryReturn]
 			}
 		}
-		if ok := t.CertPool.AppendCertsFromPEM(pem); !ok {
+		if ok := t.AppendCertsFromPEM(pem); !ok {
 			return errors.Wrapf(ErrInvalidPEMFile, "failed at item %v: %v", idx, itemSample)
 		}
 	}

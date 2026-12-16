@@ -1,7 +1,7 @@
 package config
 
 import (
-	"io/ioutil"
+	"os"
 	"reflect"
 
 	"github.com/samber/lo"
@@ -232,7 +232,7 @@ func Load(configData []byte) (*Config, error) {
 }
 
 func LoadFromFile(filename string) (*Config, error) {
-	content, err := ioutil.ReadFile(filename)
+	content, err := os.ReadFile(filename)
 	if err != nil {
 		return nil, errors.Wrapf(err, "LoadFromFile failed: %s", filename)
 	}

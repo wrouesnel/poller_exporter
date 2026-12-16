@@ -3,7 +3,7 @@ package config_test
 
 import (
 	"crypto/x509"
-	"io/ioutil"
+	"os"
 	"reflect"
 	"regexp"
 	"testing"
@@ -42,7 +42,7 @@ func GetPoolCertificates(pool *x509.CertPool) []*x509.Certificate {
 }
 
 func (s *TLSCACertsSuite) loadCertsFile(c *C, filename string) *x509.CertPool {
-	data := lo.Must(ioutil.ReadFile(filename))
+	data := lo.Must(os.ReadFile(filename))
 	intfMap := []interface{}{}
 	c.Check(yaml.Unmarshal(data, &intfMap), IsNil, Commentf("YAML decode failed"))
 
@@ -61,8 +61,8 @@ func (s *TLSCACertsSuite) TestLoadFullExample(c *C) {
 	poolCerts := GetPoolCertificates(pool)
 
 	// Check the inline and file certs are there
-	otherCert := lo.Must(certutils.LoadCertificatesFromPem(lo.Must(ioutil.ReadFile("test_data/tls_cacerts/other.crt"))))[0]
-	someCert := lo.Must(certutils.LoadCertificatesFromPem(lo.Must(ioutil.ReadFile("test_data/tls_cacerts/some.crt"))))[0]
+	otherCert := lo.Must(certutils.LoadCertificatesFromPem(lo.Must(os.ReadFile("test_data/tls_cacerts/other.crt"))))[0]
+	someCert := lo.Must(certutils.LoadCertificatesFromPem(lo.Must(os.ReadFile("test_data/tls_cacerts/some.crt"))))[0]
 
 	otherCertFound := false
 	someCertFound := false
@@ -86,8 +86,8 @@ func (s *TLSCACertsSuite) TestLoadNoSystem(c *C) {
 	poolCerts := GetPoolCertificates(pool)
 
 	// Check the inline and file certs are there
-	otherCert := lo.Must(certutils.LoadCertificatesFromPem(lo.Must(ioutil.ReadFile("test_data/tls_cacerts/other.crt"))))[0]
-	someCert := lo.Must(certutils.LoadCertificatesFromPem(lo.Must(ioutil.ReadFile("test_data/tls_cacerts/some.crt"))))[0]
+	otherCert := lo.Must(certutils.LoadCertificatesFromPem(lo.Must(os.ReadFile("test_data/tls_cacerts/other.crt"))))[0]
+	someCert := lo.Must(certutils.LoadCertificatesFromPem(lo.Must(os.ReadFile("test_data/tls_cacerts/some.crt"))))[0]
 
 	otherCertFound := false
 	someCertFound := false
@@ -263,7 +263,7 @@ func (ce *ConfigExpected) TestCompleteConfig(c *C) {
 	// The config has an identical cert specified twice, so we should load it exactly once.
 	c.Check(len(basicChecks.TLSCertificatePin.GetCerts()), Equals, 1)
 	// Double check against the pem file
-	pinnedCertSource := lo.Must(certutils.LoadCertificatesFromPem(lo.Must(ioutil.ReadFile("test_data/localhost.crt"))))[0].Raw
+	pinnedCertSource := lo.Must(certutils.LoadCertificatesFromPem(lo.Must(os.ReadFile("test_data/localhost.crt"))))[0].Raw
 	c.Check(basicChecks.TLSCertificatePin.GetCerts()[0].Raw, DeepEquals, pinnedCertSource)
 
 	basicChecks.TLSCertificatePin.GetCerts()

@@ -101,3 +101,15 @@ To get started with the repository run `go run mage.go autogen` to configure
 your repositories build hooks.
 
 To build a binary for your current platform run `go run mage.go binary`
+The build is [mage](https://magefile.org), with its targets in `magebuild/`
+(from [golang-template](https://github.com/wrouesnel/golang-template)).
+`go run mage.go -l` lists them. CI runs `style`, `lint`, `test` and `binary`:
+
+```bash
+go run mage.go style   # check formatting (`fmt` fixes it)
+go run mage.go lint    # golangci-lint, configured by .golangci.yml
+go run mage.go test    # tests, with coverage in .coverage/
+go run mage.go release linux-amd64   # a release archive under release/
+```
+
+The version is stamped into `version.Version` from `git describe`.

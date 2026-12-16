@@ -1,9 +1,24 @@
 .idea
 node_modules
-/poller_exporter
-/bin
-/.bin
-/.coverage
-/release
+
+# Build output
+/bin/
+/release/
+/.coverage/
 /.cover.out
+/.junit/
+
+# Build tools installed by mage
+/.bin/
+/.node/
+/.node.tmp/
+
+# Symlink to the current platform's binary made by `go run mage.go binary`.
+/poller_exporter
+
+# Profiling output
+*.pprof
+*.pprof.*
+*.goroutines.txt.*
+
 /test-configs

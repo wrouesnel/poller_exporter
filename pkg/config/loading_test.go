@@ -1,7 +1,7 @@
 package config //nolint:testpackage
 
 import (
-	"io/ioutil"
+	"os"
 
 	"github.com/samber/lo"
 	. "gopkg.in/check.v1"
@@ -23,7 +23,7 @@ func (cls *ConfigLoadingSuite) TestLoadingDefaultConfig(c *C) {
 }
 
 func (cls *ConfigLoadingSuite) TestLoadingCompleteConfig(c *C) {
-	configMap := lo.Must(loadConfigMap(lo.Must(ioutil.ReadFile("../../poller_exporter.complete.yml"))))
+	configMap := lo.Must(loadConfigMap(lo.Must(os.ReadFile("../../poller_exporter.complete.yml"))))
 
 	// Check the high level headers are found
 	for _, key := range []string{"web", "collector", "host_defaults", "hosts"} {
@@ -40,7 +40,7 @@ func (cls *ConfigLoadingSuite) TestLoadingCompleteConfig(c *C) {
 // TestMergingConfig.
 func (cls *ConfigLoadingSuite) TestMergingConfig(c *C) {
 	defaultMap := loadDefaultConfigMap()
-	configMap := lo.Must(loadConfigMap(lo.Must(ioutil.ReadFile("test_data/config_merge/config_merge.yml"))))
+	configMap := lo.Must(loadConfigMap(lo.Must(os.ReadFile("test_data/config_merge/config_merge.yml"))))
 
 	configMapMerge(defaultMap, configMap)
 	c.Assert(configMap, Not(IsNil))
@@ -51,7 +51,7 @@ func (cls *ConfigLoadingSuite) TestMergingConfig(c *C) {
 
 // TestLoadConfig tests that we can successfully load and parse the poller_exporter.complete.yml.
 func (cls *ConfigLoadingSuite) TestLoadConfig(c *C) {
-	config, err := Load(lo.Must(ioutil.ReadFile("../../poller_exporter.complete.yml")))
+	config, err := Load(lo.Must(os.ReadFile("../../poller_exporter.complete.yml")))
 	c.Check(err, IsNil, Commentf("%v", err))
 	c.Assert(config, Not(IsNil))
 }
