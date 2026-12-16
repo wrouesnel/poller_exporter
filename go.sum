@@ -208,8 +208,8 @@ github.com/wrouesnel/go.connect-proxy-scheme v0.0.0-20240822095422-f6d0c8f327b9 
 github.com/wrouesnel/go.connect-proxy-scheme v0.0.0-20240822095422-f6d0c8f327b9/go.mod h1:1wpgbhZYeaXwPRkzrE/y5nMM0y19tsvJ+ZUd1lpbuLo=
 github.com/wrouesnel/golang-template v0.0.0-20261216133743-cac321fbb67e h1:pirShBxu0A0N8EEucAS1Q/nmpkXRdOb5uZrfROqWr/U=
 github.com/wrouesnel/golang-template v0.0.0-20261216133743-cac321fbb67e/go.mod h1:CCetxyitkCygUPftEyH4GdLLC/7JuYNnptPUqCSEA44=
-github.com/wrouesnel/multihttp v1.1.0 h1:mWmOKabDUpkKoNwq9PVTDlVtQEgrzmXbPEUWk8MXIMU=
-github.com/wrouesnel/multihttp v1.1.0/go.mod h1:KjRm145u3LFz2LvNmMMUJnAWurjO4PZP9NNFpIolMNg=
+github.com/wrouesnel/multihttp v1.1.1 h1:ELhU+J3WDY/VBS6lTABdPKWUiac3MvhqCeSRACgcets=
+github.com/wrouesnel/multihttp v1.1.1/go.mod h1:bjOCkMKFNR36CGF7IwB/zSMeEzNkL7JfJOQ66tBZfOY=
 github.com/xi2/xz v0.0.0-20171230120015-48954b6210f8 h1:nIPpBwaJSVYIxUFsDv3M8ofmx9yWTog9BfvIu0q41lo=
 github.com/xi2/xz v0.0.0-20171230120015-48954b6210f8/go.mod h1:HUYIGzjTL3rfEspMxjDjgmT5uz5wzYJKVo23qUhYTos=
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=
