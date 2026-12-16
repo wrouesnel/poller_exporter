@@ -1,12 +1,12 @@
 //go:build mage
 
-// The project's build: poller_exporter's (magebuild, from golang-template), as
-// its targets, with what differs here in Configure.
+// The project's build: golang-template's (magebuild), as its targets, with
+// what differs here in Configure.
 package main
 
 import (
 	//mage:import
-	"github.com/wrouesnel/poller_exporter/magebuild"
+	"github.com/wrouesnel/golang-template/magebuild"
 )
 
 func init() {
