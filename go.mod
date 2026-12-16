@@ -14,7 +14,7 @@ require (
 	github.com/shaj13/go-guardian/v2 v2.11.6
 	github.com/wrouesnel/go.connect-proxy-scheme v0.0.0-20240822095422-f6d0c8f327b9
 	github.com/wrouesnel/golang-template v0.0.0-20261216112046-d7041a7bbd49
-	github.com/wrouesnel/multihttp v1.0.0
+	github.com/wrouesnel/multihttp v1.1.0
 	go.uber.org/atomic v1.12.0
 	go.uber.org/zap v1.28.0
 	golang.org/x/net v0.65.0
@@ -33,7 +33,6 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dsnet/compress v0.0.2-0.20230904184137-39efe44ab707 // indirect
 	github.com/golang/snappy v1.0.0 // indirect
-	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
 	github.com/integralist/go-findroot v0.0.0-20160518114804-ac90681525dc // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
