@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -239,20 +241,24 @@ func waitForShutdown(ctx context.Context, appLog *zap.Logger, listeners []net.Li
 	webCtx, webCancel := context.WithCancel(ctx)
 	defer webCancel()
 
+	// Closing the listeners below makes each server stop with
+	// net.ErrClosed: that is the shutdown itself, not a failure.
+	var closing atomic.Bool
 	failed := make(chan struct{})
 	go func() {
-		listenerErr, ok := <-errCh
-		if !ok {
-			return
-		}
-		close(failed)
-		webCancel()
-		for ok {
+		for listenerErr := range errCh {
+			if closing.Load() && errors.Is(listenerErr.Error, net.ErrClosed) {
+				continue
+			}
 			appLog.Error("Error from listener",
 				zap.Error(listenerErr.Error),
 				zap.String("listener_addr", listenerErr.Listener.Addr().String()))
-			// Keep receiving the rest of the errors so we can log them
-			listenerErr, ok = <-errCh
+			select {
+			case <-failed:
+			default:
+				close(failed)
+				webCancel()
+			}
 		}
 	}()
 	<-webCtx.Done()
@@ -265,6 +271,7 @@ func waitForShutdown(ctx context.Context, appLog *zap.Logger, listeners []net.Li
 		listenerFailed = true
 	default:
 	}
+	closing.Store(true)
 	for _, listener := range listeners {
 		if err := listener.Close(); err != nil {
 			appLog.Warn("Error closing listener during shutdown", zap.Error(err))

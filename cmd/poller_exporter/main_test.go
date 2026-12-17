@@ -279,6 +279,43 @@ func TestWaitForShutdownListenerFails(t *testing.T) {
 	}
 }
 
+// A clean shutdown closes the listeners, which stops their servers with
+// net.ErrClosed: that isn't logged as a listener error.
+func TestWaitForShutdownCleanStopLogsNoError(t *testing.T) {
+	t.Parallel()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unbuffered, so once the sentinel is received the server's own error
+	// has been handled.
+	errCh := make(chan *multihttp.ListenerError)
+	go func() {
+		//nolint:gosec // the test only needs Serve's error
+		errCh <- &multihttp.ListenerError{Listener: l, Error: http.Serve(l, http.NotFoundHandler())}
+		errCh <- &multihttp.ListenerError{Listener: l, Error: errors.New("sentinel")}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	core, logs := observer.New(zap.ErrorLevel)
+	if code := waitForShutdown(ctx, zap.New(core), []net.Listener{l}, errCh); code != 0 {
+		t.Errorf("exit code %d after a clean stop, want 0", code)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for logs.Len() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	for _, entry := range logs.All() {
+		if err, _ := entry.ContextMap()["error"].(string); err != "sentinel" {
+			t.Errorf("logged %q (error %q) on a clean shutdown", entry.Message, err)
+		}
+	}
+	if logs.Len() != 1 {
+		t.Errorf("%d errors logged, want only the sentinel", logs.Len())
+	}
+}
+
 type failingWriter struct{ httptest.ResponseRecorder }
 
 func (*failingWriter) Write([]byte) (int, error) { return 0, errors.New("client went away") }
