@@ -5,7 +5,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -107,42 +106,30 @@ func (hsr *HTTPStatusRange) UnmarshalText(text []byte) error {
 	return hsr.FromString(string(text))
 }
 
-// MarshalText implements the encoding.TextMarshaler.
+// MarshalText implements the encoding.TextMarshaler: the codes as single
+// codes and runs, such as "200-299 304".
 func (hsr HTTPStatusRange) MarshalText() ([]byte, error) {
-	statusCodes := make([]int, 0, len(hsr))
-	var output []string
-	for k := range hsr {
-		statusCodes = append(statusCodes, k)
-	}
-
-	sort.Ints(statusCodes)
-
-	// This could probably be neater, but its what you get when you iterate.
-	idx := 0
-	for {
-		start := statusCodes[idx]
-		prev := start
-		for {
-			idx++
-			if idx >= len(statusCodes) {
-				break
-			}
-			if statusCodes[idx]-prev != 1 {
-				// Check if it's a single number
-				if statusCodes[idx-1] == start {
-					output = append(output, fmt.Sprintf("%d", start))
-				} else {
-					output = append(output, fmt.Sprintf("%d-%d", start, statusCodes[idx-1]))
-				}
-				break
-			}
-			prev = statusCodes[idx]
-		}
-		if idx >= len(statusCodes) {
-			break
+	var codes []int
+	for code, ok := range hsr {
+		if ok {
+			codes = append(codes, code)
 		}
 	}
+	sort.Ints(codes)
 
+	output := []string{}
+	for start := 0; start < len(codes); {
+		end := start
+		for end+1 < len(codes) && codes[end+1] == codes[end]+1 {
+			end++
+		}
+		if end == start {
+			output = append(output, strconv.Itoa(codes[start]))
+		} else {
+			output = append(output, fmt.Sprintf("%d-%d", codes[start], codes[end]))
+		}
+		start = end + 1
+	}
 	return []byte(strings.Join(output, " ")), nil
 }
 
@@ -270,102 +257,76 @@ func (t *TLSCertificateMap) HasCert(cert *x509.Certificate) bool {
 	return found
 }
 
-func (t *TLSCertificateMap) HashCert(cert *x509.Certificate) Sum224 {
-	return sha256.Sum224(cert.Raw)
-}
-
-// AddCert adds a certificate to a pool.
-func (t *TLSCertificateMap) AddCert(cert *x509.Certificate) error {
+// AddCert adds a certificate to the map. A nil certificate is ignored.
+func (t *TLSCertificateMap) AddCert(cert *x509.Certificate) {
+	if cert == nil {
+		return
+	}
 	if t.certMap == nil {
 		t.certMap = make(map[Sum224]*x509.Certificate)
 	}
-
-	// Just allow this. It's not fatal.
-	if cert == nil {
-		return nil
-	}
-
-	// Hash the certificate
-	rawSum224 := sha256.Sum224(cert.Raw)
-
-	// Check that the certificate isn't being added twice.
-	if _, found := t.certMap[rawSum224]; found {
-		return nil
-	}
-
-	t.certMap[rawSum224] = cert
-	return nil
+	t.certMap[sha256.Sum224(cert.Raw)] = cert
 }
 
-// MapStructureDecode implements unmarshalling for TLSCertificateMap
-// nolint: funlen,cyclop
-func (t *TLSCertificateMap) MapStructureDecode(input interface{}) error {
-	// Get the slice
-	interfaceSlice, ok := input.([]interface{})
+// certEntries returns a certificate list setting as strings.
+func certEntries(input interface{}) ([]string, error) {
+	list, ok := input.([]interface{})
 	if !ok {
-		return errors.Wrapf(ErrInvalidInputType, "expected []string got %T", input)
+		return nil, errors.Wrapf(ErrInvalidInputType, "expected a list of certificates, got %T", input)
 	}
-
-	// Get the strings
-	strErrors := lo.Map(interfaceSlice, func(t interface{}, i int) lo.Tuple2[string, bool] {
-		strValue, ok := t.(string)
-		return lo.T2(strValue, ok)
-	})
-
-	// Extract errors
-	err := lo.Reduce[lo.Tuple2[string, bool], error](strErrors, func(r error, t lo.Tuple2[string, bool], _ int) error {
-		// Return the first error we got if its there
-		if r != nil {
-			return r
-		}
-		_, ok := lo.Unpack2(t)
+	entries := make([]string, len(list))
+	for i, item := range list {
+		entry, ok := item.(string)
 		if !ok {
-			return errors.Wrapf(ErrInvalidInputType, "invalid input type in certificate list")
+			return nil, errors.Wrapf(ErrInvalidInputType, "certificate list item %d is %T, not a string", i, item)
 		}
-		return nil
-	}, nil)
-	if err != nil {
-		return errors.Wrapf(err, "TLSCertificatePool.MapStructureDecode")
+		entries[i] = entry
 	}
+	return entries, nil
+}
 
-	// Flatten the valid list out to []string
-	caCertSpecEntries := lo.Map(strErrors, func(t lo.Tuple2[string, bool], _ int) string {
-		value, _ := lo.Unpack2(t)
-		return value
-	})
-
-	for idx, entry := range caCertSpecEntries {
-		var pem []byte
-		itemSample := ""
-		if _, err := os.Stat(entry); err == nil {
-			// Is a file
-			pem, err = os.ReadFile(entry)
-			if err != nil {
-				return errors.Wrapf(err, "could not read certificate file: %s", entry)
-			}
-			itemSample = entry
-		} else {
-			pem = []byte(entry)
-			if len(entry) < TLSCertificatePoolMaxNonFileEntryReturn {
-				itemSample = entry
-			} else {
-				itemSample = entry[:TLSCertificatePoolMaxNonFileEntryReturn]
-			}
-		}
-
-		certificates, err := certutils.LoadCertificatesFromPem(pem)
+// readPEMEntry returns the PEM of a certificate list entry, which is either a
+// file path or the PEM itself, and a short description of it for errors.
+//
+//nolint:nonamedreturns
+func readPEMEntry(entry string) (pem []byte, sample string, err error) {
+	if _, statErr := os.Stat(entry); statErr == nil {
+		pem, err = os.ReadFile(entry)
 		if err != nil {
-			return errors.Wrapf(ErrInvalidPEMFile, "failed at item %v: %v", idx, itemSample)
+			return nil, entry, errors.Wrapf(err, "could not read certificate file: %s", entry)
 		}
+		return pem, entry, nil
+	}
+	if len(entry) > TLSCertificatePoolMaxNonFileEntryReturn {
+		return []byte(entry), entry[:TLSCertificatePoolMaxNonFileEntryReturn], nil
+	}
+	return []byte(entry), entry, nil
+}
 
-		for idx, cert := range certificates {
-			if err := t.AddCert(cert); err != nil {
-				return errors.Wrapf(ErrInvalidPEMFile, "failed at item %v: %v", idx, itemSample)
-			}
+// MapStructureDecode implements unmarshalling for TLSCertificateMap. Every
+// entry must hold at least one certificate: a mistyped path would otherwise
+// turn pinning off.
+func (t *TLSCertificateMap) MapStructureDecode(input interface{}) error {
+	entries, err := certEntries(input)
+	if err != nil {
+		return errors.Wrapf(err, "TLSCertificateMap.MapStructureDecode")
+	}
+
+	for idx, entry := range entries {
+		pem, sample, err := readPEMEntry(entry)
+		if err != nil {
+			return err
+		}
+		certificates, err := certutils.LoadCertificatesFromPem(pem)
+		if err != nil || len(certificates) == 0 {
+			return errors.Wrapf(ErrInvalidPEMFile, "failed at item %v: %v", idx, sample)
+		}
+		for _, cert := range certificates {
+			t.AddCert(cert)
 		}
 	}
 
-	t.original = caCertSpecEntries
+	t.original = entries
 	return nil
 }
 
@@ -376,114 +337,39 @@ type TLSCertificatePool struct {
 	original []string
 }
 
+// systemCertPool returns the system's trusted certificates. Tests replace it.
+var systemCertPool = x509.SystemCertPool //nolint:gochecknoglobals
+
 // MapStructureDecode implements the yaml.Unmarshaler interface for tls_cacerts.
-//
-//nolint:funlen,cyclop
 func (t *TLSCertificatePool) MapStructureDecode(input interface{}) error {
-	// Get the slice
-	interfaceSlice, ok := input.([]interface{})
-	if !ok {
-		return errors.Wrapf(ErrInvalidInputType, "expected []string got %T", input)
-	}
-
-	// Get the strings
-	strErrors := lo.Map(interfaceSlice, func(t interface{}, i int) lo.Tuple2[string, bool] {
-		strValue, ok := t.(string)
-		return lo.T2(strValue, ok)
-	})
-
-	// Extract errors
-	err := lo.Reduce[lo.Tuple2[string, bool], error](strErrors, func(r error, t lo.Tuple2[string, bool], _ int) error {
-		// Return the first error we got if its there
-		if r != nil {
-			return r
-		}
-		_, ok := lo.Unpack2(t)
-		if !ok {
-			return errors.Wrapf(ErrInvalidInputType, "invalid input type in certificate list")
-		}
-		return nil
-	}, nil)
+	entries, err := certEntries(input)
 	if err != nil {
 		return errors.Wrapf(err, "TLSCertificatePool.MapStructureDecode")
 	}
 
-	// Flatten the valid list out to []string
-	caCertSpecEntries := lo.Map(strErrors, func(t lo.Tuple2[string, bool], _ int) string {
-		value, _ := lo.Unpack2(t)
-		return value
-	})
-
-	// Prescan to check for system cert package request
-	t.CertPool = nil
-	for _, entry := range caCertSpecEntries {
-		if entry == TLSCACertsSystem {
-			rootCAs, err := x509.SystemCertPool()
-			if err != nil {
-				zap.L().Warn("could not fetch system certificate pool", zap.Error(err))
-				rootCAs = x509.NewCertPool()
-			}
+	t.CertPool = x509.NewCertPool()
+	if lo.Contains(entries, TLSCACertsSystem) {
+		rootCAs, err := systemCertPool()
+		if err != nil {
+			zap.L().Warn("could not fetch system certificate pool", zap.Error(err))
+		} else {
 			t.CertPool = rootCAs
-			break
 		}
 	}
 
-	if t.CertPool == nil {
-		t.CertPool = x509.NewCertPool()
-	}
-
-	//nolint:nestif
-	for idx, entry := range caCertSpecEntries {
-		var pem []byte
-		itemSample := ""
+	for idx, entry := range entries {
 		if entry == TLSCACertsSystem {
-			// skip - handled above
 			continue
-		} else if _, err := os.Stat(entry); err == nil {
-			// Is a file
-			pem, err = os.ReadFile(entry)
-			if err != nil {
-				return errors.Wrapf(err, "could not read certificate file: %s", entry)
-			}
-			itemSample = entry
-		} else {
-			pem = []byte(entry)
-			if len(entry) < TLSCertificatePoolMaxNonFileEntryReturn {
-				itemSample = entry
-			} else {
-				itemSample = entry[:TLSCertificatePoolMaxNonFileEntryReturn]
-			}
+		}
+		pem, sample, err := readPEMEntry(entry)
+		if err != nil {
+			return err
 		}
 		if ok := t.AppendCertsFromPEM(pem); !ok {
-			return errors.Wrapf(ErrInvalidPEMFile, "failed at item %v: %v", idx, itemSample)
+			return errors.Wrapf(ErrInvalidPEMFile, "failed at item %v: %v", idx, sample)
 		}
 	}
 
-	t.original = caCertSpecEntries
-
+	t.original = entries
 	return nil
-}
-
-// IPNetwork is the config wrapper type for an IP Network.
-type IPNetwork struct {
-	net.IPNet
-}
-
-func (ipn *IPNetwork) UnmarshalYAML(unmarshal func(interface{}) error) error {
-	var s string
-	if err := unmarshal(&s); err != nil {
-		return err
-	}
-
-	_, ipnet, err := net.ParseCIDR(s)
-	if err != nil {
-		return errors.Wrapf(err, "IPNetwork.UnmarshalYAML failed: %s", s)
-	}
-
-	ipn.IPNet = *ipnet
-	return nil
-}
-
-func (ipn IPNetwork) MarshalYAML() (interface{}, error) {
-	return ipn.String(), nil
 }

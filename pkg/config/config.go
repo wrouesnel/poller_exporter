@@ -2,8 +2,6 @@
 package config
 
 import (
-	"fmt"
-
 	"github.com/pkg/errors"
 	"github.com/prometheus/common/model"
 )
@@ -124,14 +122,6 @@ type ChallengeResponseConfig struct {
 	ResponseLiteral    *string `mapstructure:"response,omitempty"`      // Literal string that must match
 	ResponseBinary     Bytes   `mapstructure:"response_b64,omitempty"`  // Literal bytes which must match - supercedes the string
 	MaxBytes           uint64  `mapstructure:"max_bytes,omitempty"`     // Maximum number of bytes to read while looking for the response regex. 0 means read until connection closes.
-}
-
-type ChallengeResponseConfigValidationError struct {
-	ServiceDescription string
-}
-
-func (r ChallengeResponseConfigValidationError) Error() string {
-	return fmt.Sprintln("validation: requires at least 1 of response_re or response:", r.ServiceDescription)
 }
 
 // HTTPRequestAuth represents configuration for sending HTTP requests.

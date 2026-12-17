@@ -21,14 +21,8 @@ var (
 // loadDefaultConfigMap returns the config file which is embedded in the binary
 // and sets defaults.
 func loadDefaultConfigMap() map[string]interface{} {
-	defaultConfig, err := loadConfigMap(DefaultConfigFile())
-	if err != nil {
-		// Panic because this should *never* happen
-		zap.L().Panic("loading embedded default_config failed - this is a bug", zap.Error(err))
-		return nil // this is never reached
-	}
-
-	return defaultConfig
+	// The embedded defaults are tested to parse.
+	return lo.Must(loadConfigMap(DefaultConfigFile()))
 }
 
 // loadConfigMap unmarshals config bytes into the map for mapstructure.
@@ -53,20 +47,11 @@ func configMapMerge(left, right map[string]interface{}) {
 			right[k] = leftValue
 			continue
 		}
-		// does exist - check if this is a map type on the right
-		switch v := rightValue.(type) {
-		case map[string]interface{}:
-			// check if map on the left
-			leftValueMap, ok := leftValue.(map[string]interface{})
-			if !ok {
-				// Not a value map on left.
-				break
-			}
-			// map on both sides - descend and merge.
-			configMapMerge(leftValueMap, v)
-		default:
-			// leave non-maps alone on the right.
-			continue
+		// Merge maps on both sides key by key; otherwise keep the right.
+		rightMap, rightIsMap := rightValue.(map[string]interface{})
+		leftMap, leftIsMap := leftValue.(map[string]interface{})
+		if rightIsMap && leftIsMap {
+			configMapMerge(leftMap, rightMap)
 		}
 	}
 }
@@ -86,6 +71,16 @@ func Decoder(target interface{}, allowUnused bool) (*mapstructure.Decoder, error
 	return decoder, nil
 }
 
+// decode decodes a config map into a new Config.
+func decode(configMap map[string]interface{}, allowUnused bool) (*Config, error) {
+	cfg := new(Config)
+	// A *Config is always a valid decoder target.
+	if err := lo.Must(Decoder(cfg, allowUnused)).Decode(configMap); err != nil {
+		return nil, errors.Wrap(err, "config map decoding failed")
+	}
+	return cfg, nil
+}
+
 // LoadAndSanitizeConfig is used purely for displaying the config to users. It removes
 // sensitive keys from the config and provides a reserialized YAML view of it.
 func LoadAndSanitizeConfig(configData []byte) (string, error) {
@@ -97,17 +92,13 @@ func LoadAndSanitizeConfig(configData []byte) (string, error) {
 
 	sanitizeConfigMap(configMap)
 
-	sanitized, err := yaml.Marshal(configMap)
-	if err != nil {
-		return "", errors.Wrap(err, "LoadAndSanitizeConfig: YAML reserialization failed")
-	}
-
-	return string(sanitized), nil
+	// A map YAML decoded always encodes again.
+	return string(lo.Must(yaml.Marshal(configMap))), nil
 }
 
 // Load loads a configuration file from the supplied bytes.
 //
-//nolint:funlen,cyclop,gocognit
+//nolint:funlen,cyclop
 func Load(configData []byte) (*Config, error) {
 	defaultMap := loadDefaultConfigMap()
 	configMap, err := loadConfigMap(configData)
@@ -122,118 +113,42 @@ func Load(configData []byte) (*Config, error) {
 	configMapMerge(defaultMap, configMap)
 
 	// Do an initial decode to detect any unused key errors
-	cfg := new(Config)
-	decoder, err := Decoder(cfg, false)
-	if err != nil {
-		return nil, errors.Wrapf(err, "Load: config map decoder failed to initialize")
-	}
-
-	if err := decoder.Decode(configMap); err != nil {
-		return nil, errors.Wrap(err, "Load: config map decoding failed")
+	if _, err := decode(configMap, false); err != nil {
+		return nil, errors.Wrap(err, "Load")
 	}
 
 	// Merge host defaults to all hosts, and host service defaults to all
-	// services. The first decode has checked the types, so the errors here
-	// are only a guard.
-	hostDefaults, err := asMap(configMap["host_defaults"], "host_defaults")
-	if err != nil {
-		return nil, err
-	}
-	hosts, err := asList(configMap["hosts"], "hosts")
-	if err != nil {
-		return nil, err
-	}
-	for _, hostIntf := range hosts {
-		host, err := asMap(hostIntf, "hosts entry")
-		if err != nil {
-			return nil, err
+	// services. The first decode has checked the sections' types, but not
+	// that list entries have values.
+	hostDefaults, _ := configMap["host_defaults"].(map[string]interface{})
+	hosts, _ := configMap["hosts"].([]interface{})
+	for hostIdx, hostIntf := range hosts {
+		host, ok := hostIntf.(map[string]interface{})
+		if !ok {
+			return nil, errors.Wrapf(ErrInvalidConfig, "hosts entry %d is empty", hostIdx+1)
 		}
 		configMapMerge(hostDefaults, host)
 
-		hostServiceDefaults, err := asMap(host["service_defaults"], "service_defaults")
-		if err != nil {
-			return nil, err
-		}
+		hostServiceDefaults, _ := host["service_defaults"].(map[string]interface{})
 		for _, checkType := range []string{"basic_checks", "challenge_response_checks", "http_checks"} {
-			services, err := asList(host[checkType], checkType)
-			if err != nil {
-				return nil, err
-			}
-			for _, serviceIntf := range services {
-				service, err := asMap(serviceIntf, checkType+" entry")
-				if err != nil {
-					return nil, err
+			services, _ := host[checkType].([]interface{})
+			for serviceIdx, serviceIntf := range services {
+				service, ok := serviceIntf.(map[string]interface{})
+				if !ok {
+					return nil, errors.Wrapf(ErrInvalidConfig, "%v: %s entry %d is empty", host["hostname"], checkType, serviceIdx+1)
 				}
 				configMapMerge(hostServiceDefaults, service)
 			}
 		}
 	}
 
-	// Do the decode after inheritance and allow unused key errors.
-	cfg = new(Config)
-	decoder, err = Decoder(cfg, true)
-	if err != nil {
-		return nil, errors.Wrapf(err, "Load: second-pass config map decoder failed to initialize")
-	}
+	// Do the decode after inheritance and allow unused key errors. The first
+	// pass has checked every value, and merging only copies values to keys of
+	// the same type, so this decode can't fail.
+	cfg := lo.Must(decode(configMap, true))
 
-	if err := decoder.Decode(configMap); err != nil {
-		return nil, errors.Wrap(err, "Load: second-pass config map decoding failed")
-	}
-
-	// Check that Prometheus extra label keys are consistent.
-	hostDefaultKeys := lo.Keys(cfg.HostDefault.ExtraLabels)
-	serviceDefaultKeys := lo.Union(hostDefaultKeys, lo.Keys(cfg.HostDefault.ServiceDefaults.ExtraLabels))
-	for _, host := range cfg.Hosts {
-		hostKeys := lo.Keys(host.ExtraLabels)
-		if _, right := lo.Difference(hostDefaultKeys, hostKeys); len(right) > 0 {
-			zap.L().Error("Extra keys must have default values from host_defaults, and this host has more then allowed",
-				zap.Strings("allowed_keys", hostDefaultKeys),
-				zap.Strings("undefined_keys", right),
-				zap.String("hostname", host.Hostname))
-			return nil, errors.Wrapf(ErrInconsistentLabels, "Load: undefined labels found for host: %v", host.Hostname)
-		}
-
-		hostServiceDefaultKeys := lo.Keys(host.ServiceDefaults.ExtraLabels)
-		if _, right := lo.Difference(serviceDefaultKeys, hostServiceDefaultKeys); len(right) > 0 {
-			zap.L().Error("Extra keys must have default values from host_defaults.service_defaults, and this host has more then allowed",
-				zap.Strings("allowed_keys", hostServiceDefaultKeys),
-				zap.Strings("undefined_keys", right),
-				zap.String("hostname", host.Hostname))
-			return nil, errors.Wrapf(ErrInconsistentLabels, "Load: undefined labels found for host: %v", host.Hostname)
-		}
-
-		for _, service := range host.BasicChecks {
-			if _, right := lo.Difference(serviceDefaultKeys, lo.Keys(service.ExtraLabels)); len(right) > 0 {
-				zap.L().Error("Extra keys must have default values from host_defaults.service_defaults, and this host has more then allowed",
-					zap.Strings("allowed_keys", hostServiceDefaultKeys),
-					zap.Strings("undefined_keys", right),
-					zap.String("hostname", host.Hostname),
-					zap.String("service", service.Name))
-				return nil, errors.Wrapf(ErrInconsistentLabels, "Load: undefined labels found for host: %v", host.Hostname)
-			}
-		}
-
-		for _, service := range host.ChallengeResponseChecks {
-			if _, right := lo.Difference(serviceDefaultKeys, lo.Keys(service.ExtraLabels)); len(right) > 0 {
-				zap.L().Error("Extra keys must have default values from host_defaults.service_defaults, and this host has more then allowed",
-					zap.Strings("allowed_keys", hostServiceDefaultKeys),
-					zap.Strings("undefined_keys", right),
-					zap.String("hostname", host.Hostname),
-					zap.String("service", service.Name))
-				return nil, errors.Wrapf(ErrInconsistentLabels, "Load: undefined labels found for host: %v", host.Hostname)
-			}
-		}
-
-		for _, service := range host.HTTPChecks {
-			if _, right := lo.Difference(serviceDefaultKeys, lo.Keys(service.ExtraLabels)); len(right) > 0 {
-				zap.L().Error("Extra keys must have default values from host_defaults.service_defaults, and this host has more then allowed",
-					zap.Strings("allowed_keys", hostServiceDefaultKeys),
-					zap.Strings("undefined_keys", right),
-					zap.String("hostname", host.Hostname),
-					zap.String("service", service.Name))
-				return nil, errors.Wrapf(ErrInconsistentLabels, "Load: undefined labels found for host: %v", host.Hostname)
-			}
-		}
+	if err := checkLabels(cfg); err != nil {
+		return nil, err
 	}
 
 	if err := validate(cfg); err != nil {
@@ -241,6 +156,49 @@ func Load(configData []byte) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// checkLabels checks that every extra label has a default: the Prometheus
+// metrics need the same label names on every series.
+func checkLabels(cfg *Config) error {
+	hostDefaultKeys := lo.Keys(cfg.HostDefault.ExtraLabels)
+	serviceDefaultKeys := lo.Union(hostDefaultKeys, lo.Keys(cfg.HostDefault.ServiceDefaults.ExtraLabels))
+
+	check := func(allowed []string, labels map[string]string, where string, host *HostConfig) error {
+		if _, undefined := lo.Difference(allowed, lo.Keys(labels)); len(undefined) > 0 {
+			zap.L().Error("Extra keys must have default values from "+where+", and this host has more than allowed",
+				zap.Strings("allowed_keys", allowed),
+				zap.Strings("undefined_keys", undefined),
+				zap.String("hostname", host.Hostname))
+			return errors.Wrapf(ErrInconsistentLabels, "Load: undefined labels found for host: %v", host.Hostname)
+		}
+		return nil
+	}
+
+	for _, host := range cfg.Hosts {
+		if err := check(hostDefaultKeys, host.ExtraLabels, "host_defaults", host); err != nil {
+			return err
+		}
+		if err := check(serviceDefaultKeys, host.ServiceDefaults.ExtraLabels, "host_defaults.service_defaults", host); err != nil {
+			return err
+		}
+		var serviceLabels []map[string]string
+		for _, svc := range host.BasicChecks {
+			serviceLabels = append(serviceLabels, svc.ExtraLabels)
+		}
+		for _, svc := range host.ChallengeResponseChecks {
+			serviceLabels = append(serviceLabels, svc.ExtraLabels)
+		}
+		for _, svc := range host.HTTPChecks {
+			serviceLabels = append(serviceLabels, svc.ExtraLabels)
+		}
+		for _, labels := range serviceLabels {
+			if err := check(serviceDefaultKeys, labels, "host_defaults.service_defaults", host); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func LoadFromFile(filename string) (*Config, error) {

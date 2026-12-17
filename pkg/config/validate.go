@@ -96,27 +96,3 @@ func dropNilValues(m map[string]interface{}) {
 		}
 	}
 }
-
-// asMap and asList return a config map's section as its expected type, or an
-// error naming it.
-func asMap(v interface{}, what string) (map[string]interface{}, error) {
-	if v == nil {
-		return map[string]interface{}{}, nil
-	}
-	m, ok := v.(map[string]interface{})
-	if !ok {
-		return nil, errors.Wrapf(ErrInvalidConfig, "%s must be a map", what)
-	}
-	return m, nil
-}
-
-func asList(v interface{}, what string) ([]interface{}, error) {
-	if v == nil {
-		return nil, nil
-	}
-	l, ok := v.([]interface{})
-	if !ok {
-		return nil, errors.Wrapf(ErrInvalidConfig, "%s must be a list", what)
-	}
-	return l, nil
-}
