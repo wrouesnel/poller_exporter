@@ -95,6 +95,8 @@ func LoadAndSanitizeConfig(configData []byte) (string, error) {
 		return "", errors.Wrap(err, "LoadAndSanitizeConfig: failed")
 	}
 
+	sanitizeConfigMap(configMap)
+
 	sanitized, err := yaml.Marshal(configMap)
 	if err != nil {
 		return "", errors.Wrap(err, "LoadAndSanitizeConfig: YAML reserialization failed")
