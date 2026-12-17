@@ -73,9 +73,28 @@ func (s *SanitizeSuite) TestRedactURL(c *C) {
 		"not a url but has @ in it":     "not a url but has @ in it",
 		"mailto:someone@example.com":    "mailto:someone@example.com",
 		"%zz@":                          "%zz@",
+		"http://u:p@h/?api_key=k1&x=1":  "http://u:<redacted>@h/?api_key=<redacted>&x=1",
+		"http://h/?Token=t&page=2":      "http://h/?Token=<redacted>&page=2",
+		"http://h/?page=2&sort=a":       "http://h/?page=2&sort=a",
+		// url.Parse rejects these, but the credentials are still hidden.
+		"http://u:p@h:bad port/":    "http://<redacted>@h:bad port/",
+		"socks5://u:p w@[::1/":      "socks5://<redacted>@[::1/",
+		"http://h:bad port/no-cred": "http://h:bad port/no-cred",
 	} {
 		c.Check(redactURL(in), Equals, want, Commentf("input %q", in))
 	}
+}
+
+func (s *SanitizeSuite) TestKeysMatchInAnyCase(c *C) {
+	m := map[string]interface{}{
+		"Password":     "p1",
+		"PASSWORD":     "p2",
+		"HTTP_Headers": []interface{}{map[string]interface{}{"Authorization": "a"}},
+	}
+	sanitizeConfigMap(m)
+	c.Check(m["Password"], Equals, Redacted)
+	c.Check(m["PASSWORD"], Equals, Redacted)
+	c.Check(m["HTTP_Headers"], DeepEquals, []interface{}{map[string]interface{}{"Authorization": Redacted}})
 }
 
 func (s *SanitizeSuite) TestHeadersNotAList(c *C) {

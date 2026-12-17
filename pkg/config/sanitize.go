@@ -2,6 +2,7 @@ package config
 
 import (
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -10,11 +11,12 @@ const Redacted = "<redacted>"
 
 // sanitizeConfigMap replaces, in place, the secrets in a decoded configuration
 // map: the value of every password key, every HTTP header value (headers
-// carry tokens and cookies as often as anything else), and the password of
-// any URL with userinfo, such as a proxy URL.
+// carry tokens and cookies as often as anything else), and in URLs, the
+// password and the values of query parameters that look like credentials.
+// Keys match in any case, as config decoding does.
 func sanitizeConfigMap(configMap map[string]interface{}) {
 	for k, v := range configMap {
-		switch k {
+		switch strings.ToLower(k) {
 		case "password":
 			configMap[k] = Redacted
 		case "http_headers":
@@ -59,20 +61,49 @@ func redactHeaders(v interface{}) interface{} {
 	return headerMaps
 }
 
-// redactURL hides the password of a URL with userinfo, leaving any other
-// string unchanged.
+// secretQueryParam matches query parameter names that usually carry
+// credentials.
+var secretQueryParam = regexp.MustCompile(`(?i)token|key|secret|pass|auth|sig|credential`) //nolint:gochecknoglobals
+
+// userinfo matches the userinfo of something URL-shaped, for strings that
+// url.Parse rejects.
+var userinfo = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#@]*@`) //nolint:gochecknoglobals
+
+// redactURL hides the password and secret-looking query parameter values of
+// a URL, leaving any other string unchanged.
 func redactURL(s string) string {
-	if !strings.Contains(s, "@") {
+	if !strings.Contains(s, "://") {
 		return s
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.User == nil {
+	if err != nil {
+		// Unparseable, but it may still hold credentials: hide all userinfo.
+		return userinfo.ReplaceAllString(s, "${1}"+Redacted+"@")
+	}
+	changed := false
+	if u.User != nil {
+		if _, hasPassword := u.User.Password(); hasPassword {
+			u.User = url.UserPassword(u.User.Username(), Redacted)
+			changed = true
+		}
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		queryChanged := false
+		for name := range q {
+			if secretQueryParam.MatchString(name) {
+				q[name] = []string{Redacted}
+				queryChanged = true
+			}
+		}
+		if queryChanged {
+			u.RawQuery = q.Encode()
+			changed = true
+		}
+	}
+	if !changed {
 		return s
 	}
-	if _, hasPassword := u.User.Password(); !hasPassword {
-		return s
-	}
-	u.User = url.UserPassword(u.User.Username(), Redacted)
-	// url.String would escape the placeholder's angle brackets.
-	return strings.Replace(u.String(), url.QueryEscape(Redacted), Redacted, 1)
+	// url.String escapes the placeholder's angle brackets.
+	return strings.ReplaceAll(u.String(), url.QueryEscape(Redacted), Redacted)
 }
