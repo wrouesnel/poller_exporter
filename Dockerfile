@@ -2,7 +2,8 @@
 # Builds on the host platform and cross-compiles for the target, so multi-arch
 # builds don't run the Go toolchain under emulation. The image is Docker Hub's
 # golang, through mirror.gcr.io, as Docker Hub rate-limits CI's anonymous pulls.
-FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27 AS build
+# Pinned by digest as well as tag; Dependabot updates both.
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
 
 ARG TARGETOS
 ARG TARGETARCH

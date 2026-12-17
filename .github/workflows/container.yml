@@ -12,49 +12,75 @@ on:
     tags:
       - v*
 
+# Jobs get only what they ask for, not the repository's default token
+# permissions; the integration run called for tags inherits this.
+permissions:
+  contents: read
+
+# One image build per ref at a time, so an older build can't finish last and
+# overwrite :latest or :main with an older commit.
+concurrency:
+  group: container-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # Tag pushes don't come through Build and Test, so test them here first.
+  integration:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/integration.yml
+
   container-build:
+    needs:
+      - integration
     # workflow_run fires on any completion, including pull requests from forks
     # (whose head branch may also be called main), and runs with this repo's
-    # token: only build images from passing push builds of this repo.
+    # token: only build images from passing push builds of this repo. A tag
+    # push builds only if its own integration run passed.
     if: >-
-      github.event_name == 'push' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+      always() &&
+      ((github.event_name == 'push' && needs.integration.result == 'success') ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Build the commit that was tested, not the branch head. Full history
           # and tags let `git describe` stamp the version.
           ref: ${{ github.event.workflow_run.head_sha || github.ref }}
           fetch-depth: 0
 
+      # For workflow_run, github.sha is the branch head when the run started, not
+      # the tested commit that was checked out, so tag and label from the checkout.
+      - name: Commit
+        id: commit
+        run: |
+          echo "long=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      # No QEMU: the Dockerfile cross-compiles on the build platform, and its
+      # final stage runs nothing, so no foreign-architecture code is executed.
       # Images come from mirror.gcr.io, Google's cache of Docker Hub, here and
       # in the Dockerfile: Docker Hub rate-limits anonymous pulls by IP, and
       # GitHub's hosted runners share theirs (429 Too Many Requests).
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-        with:
-          image: mirror.gcr.io/tonistiigi/binfmt:latest
-
       - name: Set up Docker Buildx
         id: buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -62,7 +88,7 @@ jobs:
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -74,11 +100,13 @@ jobs:
             type=semver,pattern={{major}}
             type=ref,event=branch
             type=ref,event=pr
-            type=sha
-            type=sha,format=long
+            type=raw,value=sha-${{ steps.commit.outputs.short }}
+            type=raw,value=sha-${{ steps.commit.outputs.long }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.commit.outputs.long }}
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
