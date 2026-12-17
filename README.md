@@ -33,6 +33,15 @@ provides a degree of self-describing functionality.
 For production deployments use a tagged release, or better, the full hash.
 The docker containers default logging to JSON mode.
 
+The container image tags are `:latest` and `:main` for the head of the main
+branch, `:<version>`, `:<major>.<minor>` and `:<major>` for releases, and
+`:sha-<commit>` for every build.
+
+The container runs as root, because ICMP ping checks need raw sockets
+(`CAP_NET_RAW`, which Docker grants root by default). If you don't use ping
+checks (`disable_ping: true`), run it as an unprivileged user instead, for
+example with `docker run --user 65534:65534 ...`.
+
 # Configuration
 This tool is intended to be deployed on all servers in your environment, and its
 configuration provised via a tool such as Ansible or a Kubernetes ConfigMap.

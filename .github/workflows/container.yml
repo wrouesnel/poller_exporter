@@ -91,8 +91,11 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # :latest is the head of main only. The default (latest=auto) would
+          # also move it on every semver tag, so a backport tag rolled it back.
+          flavor: |
+            latest=false
           tags: |
-            # set latest tag for default branch
             type=raw,value=latest,enable={{is_default_branch}}
             type=schedule
             type=semver,pattern={{version}}

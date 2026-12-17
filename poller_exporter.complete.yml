@@ -58,11 +58,12 @@ host_defaults:
     # proxy specifies the proxy server to make outbound connections through.
     # It can be specified globally, per-host or per-service and supports
     # SOCKS5 and HTTP CONNECT methods.
-    # The special value "environment" (which is the default) configures the
-    # proxy from the all_proxy and no_proxy environment variables, "direct"
-    # disables any proxy usage.
-    # Otherwise, a proxy URL may be provided directly.
-    proxy: environment
+    # The special value "environment" configures the proxy from the all_proxy
+    # and no_proxy environment variables, and "direct" (the default) disables
+    # any proxy usage.
+    # Otherwise, a proxy URL may be provided directly: http:// for HTTP CONNECT,
+    # or socks5://.
+    proxy: direct
     # proxy_auth, if specified, configures authentication for a proxy server.
     # It applies to a proxy URL set here, in place of any user:password in the
     # URL itself; with "environment" or "direct" it does nothing, so put the
@@ -181,6 +182,9 @@ hosts:
                         # sent by default. If blank, then the hostname is not sent as an SNI indication.
                         # If omitted and an HTTP check with a URL is specified, then the name in the
                         # HTTP Server URL is used.
+                        # The certificate is checked against this name. A host given as an IP
+                        # address, with no tls_sni_name, is checked against no name at all, so any
+                        # certificate from a trusted CA is valid: set tls_sni_name to check it.
         # require an exact match of a certificate to report status OK for this service.
         # generally should be used with tls_verify_fail_ok to track whether the certificate
         # issued by a private CA has changed
