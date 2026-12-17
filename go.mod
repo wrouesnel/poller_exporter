@@ -14,7 +14,7 @@ require (
 	github.com/samber/lo v1.53.0
 	github.com/shaj13/go-guardian/v2 v2.11.6
 	github.com/wrouesnel/go.connect-proxy-scheme v0.0.0-20240822095422-f6d0c8f327b9
-	github.com/wrouesnel/golang-template v0.1.0
+	github.com/wrouesnel/golang-template v0.1.1-0.20261217005050-df3b7c87faa7
 	github.com/wrouesnel/multihttp v1.1.1
 	go.uber.org/atomic v1.12.0
 	go.uber.org/zap v1.28.0
