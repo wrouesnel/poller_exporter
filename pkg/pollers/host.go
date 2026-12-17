@@ -1,7 +1,9 @@
 package pollers
 
 import (
+	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/wrouesnel/poller_exporter/pkg/config"
@@ -18,8 +20,6 @@ import (
 // If the host fails to be resolvable or routable, then all pollers beneath it
 // stop returning data (specifically they return NaN).
 type Host struct {
-	IP string // Resolved IP address (from last poll)
-
 	Pollers []Poller // List of services to poll
 
 	// Instantaneous metrics (easy to alert against)
@@ -35,6 +35,10 @@ type Host struct {
 	PingResultCount *prometheus.CounterVec // cumulative count of pings
 	LatencyCount    prometheus.Counter     // cumulative latency from successful polls
 
+	// mu guards the poll state below, which a poll writes while a scrape or
+	// the web UI reads it.
+	mu          sync.Mutex
+	ip          string        // Resolved IP address (from last poll)
 	lastPoll    time.Time     // Time we last polled
 	pingStatus  Status        // Last known ping result
 	pingLatency time.Duration // Last known ping time
@@ -59,7 +63,6 @@ func NewHost(opts *config.HostConfig) *Host {
 
 	// Setup the host
 	newHost := Host{
-		IP: "", // Initially unresolved
 		NumPolls: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace:   Namespace,
 			Subsystem:   "host",
@@ -151,41 +154,69 @@ func NewHost(opts *config.HostConfig) *Host {
 	newHost.PingLatency.Set(math.NaN())
 	newHost.LastPollTime.Set(math.NaN())
 
-	// Setup it's services
+	// Setup it's services. Two checks of one type with the same name,
+	// protocol and port would export the same metrics, which fails the whole
+	// scrape, so keep the first and skip the rest, as for repeated hosts.
+	seen := map[string]bool{}
+	addPoller := func(pollerType string, svc config.BasicServiceConfig, newPoller func() Poller) {
+		key := fmt.Sprintf("%s/%s/%s/%d", pollerType, svc.Name, svc.Protocol, svc.Port)
+		if seen[key] {
+			newHost.log().Warn("Discarding repeat configuration of the same check",
+				zap.String("poller_type", pollerType), zap.String("name", svc.Name),
+				zap.String("proto", svc.Protocol), zap.Uint64("port", svc.Port))
+			return
+		}
+		seen[key] = true
+		newHost.Pollers = append(newHost.Pollers, newPoller())
+	}
+
 	for _, basicCfg := range opts.BasicChecks {
-		newHost.Pollers = append(newHost.Pollers, Poller(NewBasicService(&newHost, *basicCfg, nil)))
+		addPoller(PollerTypeBasic, *basicCfg, func() Poller { return NewBasicService(&newHost, *basicCfg, nil) })
 	}
 
 	for _, crCfg := range opts.ChallengeResponseChecks {
-		newHost.Pollers = append(newHost.Pollers, Poller(NewChallengeResponseService(&newHost, *crCfg)))
+		addPoller(PollerTypeChallengeResponse, crCfg.BasicServiceConfig, func() Poller { return NewChallengeResponseService(&newHost, *crCfg) })
 	}
 
 	for _, httpCfg := range opts.HTTPChecks {
-		newHost.Pollers = append(newHost.Pollers, Poller(NewHTTPService(&newHost, *httpCfg)))
+		addPoller(PollerTypeHTTP, httpCfg.BasicServiceConfig, func() Poller { return NewHTTPService(&newHost, *httpCfg) })
 	}
 
 	return &newHost
 }
 
 func (s *Host) Status() Status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.pingStatus
 }
 
+// IP is the address the hostname resolved to on the last poll, or "".
+func (s *Host) IP() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ip
+}
+
 func (s *Host) Latency() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.pingLatency
 }
 
 func (s *Host) LastPoll() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.lastPoll
 }
 
 func (s *Host) SincePoll() time.Duration {
-	return time.Since(s.lastPoll)
+	return time.Since(s.LastPoll())
 }
 
 // Return the expected time till the next poll is attempted.
 func (s *Host) NextPoll() time.Duration {
-	return time.Until(s.lastPoll.Add(time.Duration(s.PollFrequency)))
+	return time.Until(s.LastPoll().Add(time.Duration(s.PollFrequency)))
 }
 
 func (s *Host) Describe(ch chan<- *prometheus.Desc) {
@@ -213,21 +244,20 @@ func (s *Host) Collect(ch chan<- prometheus.Metric) {
 	s.LastPollTime.Collect(ch)
 	s.Resolvable.Collect(ch)
 
+	pingStatus, pingLatency := s.Status(), s.Latency()
+
 	// Reachable?
-	s.PathReachable.Set(float64(s.pingStatus))
+	s.PathReachable.Set(float64(pingStatus))
 	s.PathReachable.Collect(ch)
 
 	//Latency
-	switch {
-	case s.pingStatus == PollStatusFailed:
+	switch pingStatus {
+	case PollStatusFailed:
 		s.PingLatency.Set(math.Inf(1))
-	case s.pingStatus == PollStatusSuccess:
-		s.PingLatency.Set(float64(s.pingLatency / time.Microsecond))
-	case math.IsNaN(float64(s.pingStatus)):
+	case PollStatusSuccess:
+		s.PingLatency.Set(float64(pingLatency / time.Microsecond))
+	default: // unknown (NaN)
 		s.PingLatency.Set(math.NaN())
-	default:
-		s.log().Warn("Unknown PollStatus value returned")
-		s.PingLatency.Set(float64(s.pingLatency / time.Microsecond))
 	}
 	s.PingLatency.Collect(ch)
 
@@ -244,8 +274,11 @@ func (s *Host) Collect(ch chan<- prometheus.Metric) {
 // Polls this host, and queues up the next poll.
 func (s *Host) Poll(limiter *Limiter, hostQueue chan<- *Host) {
 	// Mark the start of the poller and increment the count
-	s.lastPoll = time.Now()
-	s.LastPollTime.Set(float64(s.lastPoll.Unix()))
+	now := time.Now()
+	s.mu.Lock()
+	s.lastPoll = now
+	s.mu.Unlock()
+	s.LastPollTime.Set(float64(now.Unix()))
 	s.NumPolls.Inc()
 
 	// Use the connection limiter in this closure so we can ensure an unlock
@@ -262,7 +295,9 @@ func (s *Host) Poll(limiter *Limiter, hostQueue chan<- *Host) {
 			s.ResolvableCount.WithLabelValues(MetricLabelFailed).Inc()
 			return
 		}
-		s.IP = ipAddrs[0]
+		s.mu.Lock()
+		s.ip = ipAddrs[0]
+		s.mu.Unlock()
 		s.Resolvable.Set(1)
 		s.ResolvableCount.WithLabelValues(MetricLabelSuccess).Inc()
 		s.log().Debug("Resolved hostname")
@@ -271,7 +306,7 @@ func (s *Host) Poll(limiter *Limiter, hostQueue chan<- *Host) {
 		if !s.PingDisable {
 			s.doPing()
 		} else {
-			s.pingStatus = PollStatusUnknown
+			s.setPing(PollStatusUnknown, s.Latency())
 		}
 
 		// Call poller methods
@@ -300,32 +335,38 @@ func (s *Host) doPing() {
 	// Try pinging the host up to PingCount times till it responds.
 	// possibly we should calculate dropped packets, but there's lots of
 	// reasons it could happen and better ways to do it too.
-	var pingSuccess bool
+	ip := net.ParseIP(s.IP())
 	for i := uint64(0); i < s.PingCount; i++ {
 		s.log().Debug("Pinging")
-		ok, latency := ping.Ping(net.ParseIP(s.IP), time.Duration(s.PingTimeout))
-
+		ok, latency := pinger(ip, time.Duration(s.PingTimeout))
 		if ok {
-			pingSuccess = ok
-			s.pingLatency = latency
-			s.LatencyCount.Add(float64(latency) / float64(time.Second))
+			s.LatencyCount.Add(latency.Seconds())
 			s.PingResultCount.WithLabelValues(MetricLabelSuccess).Inc()
-			break
+			s.log().Info("PollStatusSuccess ICMP ECHO", zap.Duration("pingLatency", latency))
+			s.ReachableCount.WithLabelValues(MetricLabelSuccess).Inc()
+			s.setPing(PollStatusSuccess, latency)
+			return
 		}
 		s.PingResultCount.WithLabelValues(MetricLabelFailed).Inc()
 	}
 
-	if pingSuccess {
-		s.log().Info("PollStatusSuccess ICMP ECHO", zap.Duration("pingLatency", s.pingLatency))
-		s.pingStatus = PollStatusSuccess
-		s.ReachableCount.WithLabelValues(MetricLabelSuccess).Inc()
-	} else {
-		s.log().Info("PollStatusFailed ICMP ECHO", zap.Uint64("pings", s.PingCount))
-		s.pingStatus = PollStatusFailed
-		s.ReachableCount.WithLabelValues(MetricLabelFailed).Inc()
-	}
+	s.log().Info("PollStatusFailed ICMP ECHO", zap.Uint64("pings", s.PingCount))
+	s.ReachableCount.WithLabelValues(MetricLabelFailed).Inc()
+	s.setPing(PollStatusFailed, s.Latency())
 }
 
+func (s *Host) setPing(status Status, latency time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pingStatus = status
+	s.pingLatency = latency
+}
+
+// pinger sends an ICMP echo. Tests replace it, as real pings need privileges.
+var pinger = defaultPinger //nolint:gochecknoglobals
+
+var defaultPinger = ping.Ping //nolint:gochecknoglobals
+
 func (s *Host) log() *zap.Logger {
-	return zap.L().With(zap.String("host", s.Hostname), zap.String("ip", s.IP))
+	return zap.L().With(zap.String("host", s.Hostname), zap.String("ip", s.IP()))
 }

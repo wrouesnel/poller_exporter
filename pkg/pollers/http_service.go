@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
@@ -40,24 +41,34 @@ type HTTPService struct {
 	responseCount    *prometheus.CounterVec // Cumulative count of success and failed responses
 	redirectCount    prometheus.Gauge       // Number of redirects before receiving a response body
 
-	serviceChallengeable     Status        // Service can be successfully challenged
-	serviceChallengeSize     float64       // Number of bytes sent to the service
-	serviceChallengeStart    time.Time     // Time the service challenge began
-	serviceChallengeDuration time.Duration // Time service took to receive challenge
-
-	serviceResponseTTB time.Duration // Duration from end-of-challenge to first byte of response
-
-	serviceResponsive       Status        // Service responds when challenged
-	serviceResponseSize     float64       // Number of bytes service responded with
-	serviceResponseDuration time.Duration // Duration to receive total response (upto MaxBytes)
-
-	lastResponseStatus int   // last status code
-	lastRedirectCount  int64 // last redirect count
+	mu    sync.Mutex
+	state httpState
 
 	config config.HTTPServiceConfig
 
 	basePoller BasePoller // HTTP service *is not* a base poller but needs to be able to call it.
 	Poller                // but it is a Poller
+}
+
+// httpState is the outcome of an HTTP poll, published whole like
+// challengeResponseState.
+type httpState struct {
+	challengeResponseState
+
+	lastResponseStatus int   // last status code: -1 before the first poll, 0 for no response
+	lastRedirectCount  int64 // last redirect count
+}
+
+func (hs *HTTPService) getState() httpState {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	return hs.state
+}
+
+func (hs *HTTPService) setState(st httpState) {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	hs.state = st
 }
 
 //nolint:funlen
@@ -131,8 +142,14 @@ func NewHTTPService(host *Host, opts config.HTTPServiceConfig) *HTTPService {
 			ConstLabels: constantLabels,
 		}),
 
-		lastResponseStatus: -1,
-		lastRedirectCount:  -1,
+		state: httpState{
+			challengeResponseState: challengeResponseState{
+				serviceChallengeable: PollStatusUnknown,
+				serviceResponsive:    PollStatusUnknown,
+			},
+			lastResponseStatus: -1,
+			lastRedirectCount:  -1,
+		},
 
 		config:     opts,
 		basePoller: basePoller,
@@ -142,15 +159,16 @@ func NewHTTPService(host *Host, opts config.HTTPServiceConfig) *HTTPService {
 	return &newService
 }
 
-func (hs *HTTPService) checkResponse() Status {
-	if _, ok := hs.config.SuccessStatuses[hs.lastResponseStatus]; ok {
+// checkResponse returns whether a response status is a success.
+func (hs *HTTPService) checkResponse(lastResponseStatus int) Status {
+	if _, ok := hs.config.SuccessStatuses[lastResponseStatus]; ok {
 		return PollStatusSuccess
 	}
-	if hs.lastResponseStatus == -1 {
+	if lastResponseStatus == -1 {
 		return PollStatusUnknown
 	}
 	// Anything that's not 0 is also allowed if not defined
-	if len(hs.config.SuccessStatuses) == 0 && hs.lastResponseStatus != 0 {
+	if len(hs.config.SuccessStatuses) == 0 && lastResponseStatus != 0 {
 		return PollStatusSuccess
 	}
 
@@ -163,10 +181,11 @@ func (hs *HTTPService) Status() Status {
 	if hs.basePoller.Status() == PollStatusFailed || hs.basePoller.Status() == PollStatusUnknown {
 		return hs.basePoller.Status()
 	}
-	return hs.checkResponse()
+	return hs.checkResponse(hs.getState().lastResponseStatus)
 }
 
 func (hs *HTTPService) Describe(ch chan<- *prometheus.Desc) {
+	hs.responseReceived.Describe(ch)
 	hs.responseSuccess.Describe(ch)
 	hs.responseCount.Describe(ch)
 	hs.redirectCount.Describe(ch)
@@ -178,43 +197,24 @@ func (hs *HTTPService) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (hs *HTTPService) Collect(ch chan<- prometheus.Metric) {
-	// Check if we got *any* response
-	if hs.lastResponseStatus > 0 {
+	st := hs.getState()
+	// Was *any* response received?
+	switch {
+	case st.lastResponseStatus > 0:
 		hs.responseReceived.Set(1)
+	case st.lastResponseStatus == 0:
+		hs.responseReceived.Set(0)
+	default:
+		hs.responseReceived.Set(math.NaN())
 	}
 	// Check if the response was a success code
 	hs.responseSuccess.Set(float64(hs.Status()))
 	// Set the redirect count
-	hs.redirectCount.Set(float64(hs.lastRedirectCount))
+	hs.redirectCount.Set(float64(st.lastRedirectCount))
 
-	// Request Start
-	hs.ServiceChallengeStartTimeStamp.Set(float64(hs.serviceChallengeStart.Unix()))
+	st.setMetrics(&hs.ChallengeResponseMetricSet)
 
-	// Request metrics
-	hs.ServiceRequestSuccessful.Set(float64(hs.serviceChallengeable))
-	hs.ServiceRequestSize.Set(hs.serviceChallengeSize)
-	if hs.serviceChallengeDuration != 0 { // Nothing should take 0 nanoseconds
-		hs.ServiceChallengeTime.Set(float64(hs.serviceChallengeDuration / time.Microsecond))
-	} else {
-		hs.ServiceChallengeTime.Set(math.NaN())
-	}
-
-	// Response
-	if hs.serviceResponseTTB != 0 { // Nothing should take 0 nanoseconds
-		hs.ServiceResponseTimeToFirstByte.Set(float64(hs.serviceResponseTTB / time.Microsecond))
-	} else {
-		hs.ServiceResponseTimeToFirstByte.Set(math.NaN())
-	}
-
-	// Counters
-	hs.ServiceRespondedSuccessfully.Set(float64(hs.serviceResponsive))
-	hs.ServiceResponseSize.Set(hs.serviceResponseSize)
-	if hs.serviceResponseDuration != 0 { // Nothing should take 0 nanoseconds
-		hs.ServiceResponseDuration.Set(float64(hs.serviceResponseDuration / time.Microsecond))
-	} else {
-		hs.ServiceResponseDuration.Set(math.NaN())
-	}
-
+	hs.responseReceived.Collect(ch)
 	hs.responseSuccess.Collect(ch)
 	hs.responseCount.Collect(ch)
 	hs.redirectCount.Collect(ch)
@@ -243,19 +243,16 @@ func (hs *HTTPService) Poll() {
 		zap.Uint64("port", hs.Port()),
 	)
 
+	var st httpState
+	defer func() { hs.setState(st) }()
+
 	l.Debug("Getting network connection from base poller")
 	conn := hs.basePoller.doPoll()
 	if conn == nil {
 		// If no connection after poll, set metrics to fail statuses and exit.
-		if conn == nil {
-			hs.serviceChallengeable = PollStatusUnknown
-			hs.serviceChallengeSize = math.NaN()
-			hs.serviceChallengeDuration = 0
-			hs.serviceResponsive = PollStatusUnknown
-			hs.serviceResponseSize = math.NaN()
-			hs.serviceResponseDuration = 0
-			return
-		}
+		st.noChallenge()
+		st.noResponse()
+		return
 	}
 	defer func() {
 		if err := conn.Close(); err != nil {
@@ -268,24 +265,11 @@ func (hs *HTTPService) Poll() {
 
 	// HTTP is hard to trace - use the counting conn so we can get request size.
 	connCounters := counting.NewConnCounters()
-	countingConn := &PollConnection{
-		Conn:     counting.NewConn(conn, connCounters),
-		dialer:   conn.dialer,
-		deadline: conn.deadline,
-		ctx:      conn.ctx,
-	}
-
-	l.Debug("Creating new HTTP client for request")
-	client, redirectCount := NewHTTPClient(countingConn,
-		hs.config.EnableRedirects, hs.config.HTTPMaxRedirects,
-		httpTLSConfig{
-			TLSEnable:               hs.config.TLSEnable,
-			TLSVerifyFailOk:         hs.config.TLSVerifyFailOk,
-			TLSServerNameIndication: hs.config.TLSServerNameIndication,
-			TLSCertificatePin:       hs.config.TLSCertificatePin,
-			TLSCACerts:              hs.config.TLSCACerts,
-		},
-	)
+	// It wraps the raw connection: the HTTP transport closes it when it
+	// follows a redirect, and the redirected request still needs the poll's
+	// context, so only the deferred conn.Close above releases that.
+	countingConn := conn.wrap(counting.NewConn(conn.Conn, connCounters))
+	countingConn.cancel = nil
 
 	// Get the URL
 	var url url.URL
@@ -303,24 +287,6 @@ func (hs *HTTPService) Poll() {
 
 	l = l.With(zap.String("uri", url.String()))
 
-	// Get the challenge
-	var bodyWriter io.ReadCloser
-	bodyWriter = nil
-	if hs.isWriter() {
-		var challenge []byte
-		switch {
-		case hs.config.ChallengeBinary != nil:
-			challenge = hs.config.ChallengeBinary
-		case hs.config.ChallengeString != nil:
-			challenge = []byte(*hs.config.ChallengeString)
-		default:
-			// this normally shouldn't happen, but this function cannot return an
-			// error so we must send something.
-			challenge = []byte("")
-		}
-		bodyWriter = io.NopCloser(bytes.NewBuffer(challenge))
-	}
-
 	// Get the headers
 	headers := make(http.Header)
 	for _, headerMap := range hs.config.Headers {
@@ -329,69 +295,75 @@ func (hs *HTTPService) Poll() {
 		}
 	}
 
-	// Construct the request
-	httpRequest := &http.Request{
+	l.Debug("Creating new HTTP client for request")
+	client, redirectCount := NewHTTPClient(countingConn,
+		hs.config.EnableRedirects, hs.config.HTTPMaxRedirects,
+		httpTLSConfig{
+			TLSEnable:               hs.config.TLSEnable,
+			TLSVerifyFailOk:         hs.config.TLSVerifyFailOk,
+			TLSServerNameIndication: hs.config.TLSServerNameIndication,
+			TLSCertificatePin:       hs.config.TLSCertificatePin,
+			TLSCACerts:              hs.config.TLSCACerts,
+		},
+		lo.Keys(headers),
+	)
+
+	// Get the challenge
+	var bodyWriter io.ReadCloser
+	if hs.isWriter() {
+		var challenge []byte
+		switch {
+		case hs.config.ChallengeBinary != nil:
+			challenge = hs.config.ChallengeBinary
+		case hs.config.ChallengeString != nil:
+			challenge = []byte(*hs.config.ChallengeString)
+		}
+		bodyWriter = io.NopCloser(bytes.NewBuffer(challenge))
+	}
+
+	// Construct the request. Its context carries the poll's deadline to any
+	// connection a redirect dials.
+	httpRequest := (&http.Request{
 		Method: hs.config.Verb.String(),
 		URL:    &url,
 		Header: headers,
 		Body:   bodyWriter,
 		Host:   url.Host,
-	}
+	}).WithContext(conn.Context())
 
 	if authCfg := hs.config.RequestAuth.BasicAuth; authCfg != nil {
 		l.Debug("Request configured with BasicAuth")
 		httpRequest.SetBasicAuth(authCfg.Username, authCfg.Password)
 	}
 
-	hs.serviceChallengeStart = time.Now() // Start time from initial request
+	st.serviceChallengeStart = time.Now() // Start time from initial request
 	l.Debug("Executing HTTP request")
 	resp, err := client.Do(httpRequest)
-	hs.serviceChallengeSize = float64(connCounters.Write.Count())
-	hs.serviceChallengeDuration = time.Since(hs.serviceChallengeStart)
+	st.serviceChallengeSize = float64(connCounters.Write.Count())
+	st.serviceChallengeDuration = time.Since(st.serviceChallengeStart)
 	if err != nil {
 		l.Info("Error making HTTP request to host ", zap.String("hostname", hs.Host().Hostname), zap.Error(err))
-		hs.lastResponseStatus = 0
-		hs.lastRedirectCount = 0
-		// Challenge size on error is considered obtained here
-		hs.serviceChallengeable = PollStatusFailed
-
-		hs.serviceResponsive = PollStatusFailed
-		hs.serviceResponseDuration = 0
-		hs.serviceResponseSize = 0
-		hs.serviceResponseTTB = 0
+		st.lastResponseStatus = 0
+		st.lastRedirectCount = redirectCount.Load()
+		st.serviceChallengeable = PollStatusFailed
+		st.serviceResponsive = PollStatusFailed
+		hs.responseCount.WithLabelValues(MetricLabelFailed).Inc()
+		st.countResults(&hs.ChallengeResponseMetricSet)
 		return
 	}
 
 	defer resp.Body.Close()
 	l.Debug("HTTP response",
-		zap.String("hostname", hs.Host().Hostname),
-		zap.Uint64("port", hs.Port()),
 		zap.Int("http_status_code", resp.StatusCode),
 		zap.String("http_status", resp.Status))
 	// Service responded - set status code
-	hs.lastResponseStatus = resp.StatusCode
+	st.lastResponseStatus = resp.StatusCode
 	// Get the redirect count after the request
-	hs.lastRedirectCount = redirectCount.Load()
-
-	// If response status is -1 then service didn't respond with HTTP == not challengeable
-	if hs.lastResponseStatus == -1 {
-		hs.serviceChallengeable = PollStatusFailed
-
-		// We haven't actually matched anything from the part we query, so responsive == unknown
-		hs.serviceResponsive = PollStatusUnknown
-		hs.serviceResponseDuration = 0
-		hs.serviceResponseSize = 0
-		hs.serviceResponseTTB = 0
-	} else {
-		hs.serviceChallengeable = PollStatusSuccess
-		hs.serviceChallengeDuration = time.Since(hs.serviceChallengeStart)
-	}
-
-	// Determine success code
-	httpResponseStatus := hs.checkResponse()
+	st.lastRedirectCount = redirectCount.Load()
+	st.serviceChallengeable = PollStatusSuccess
 
 	// Handle counters
-	if httpResponseStatus == PollStatusSuccess {
+	if hs.checkResponse(st.lastResponseStatus) == PollStatusSuccess {
 		hs.responseCount.WithLabelValues(MetricLabelSuccess).Inc()
 	} else {
 		hs.responseCount.WithLabelValues(MetricLabelFailed).Inc()
@@ -399,37 +371,21 @@ func (hs *HTTPService) Poll() {
 
 	// Do response body matching
 	if hs.isReader() {
-		hs.serviceResponsive, hs.serviceResponseSize, hs.serviceResponseTTB = TryReadMatch(resp.Body, &hs.config.ChallengeResponseConfig)
-		hs.serviceResponseDuration = time.Since(hs.serviceChallengeStart)
+		st.serviceResponsive, st.serviceResponseSize, st.serviceResponseTTB = TryReadMatch(resp.Body, &hs.config.ChallengeResponseConfig)
+		st.serviceResponseDuration = time.Since(st.serviceChallengeStart)
 	} else {
 		// If we're not a reader, then responsiveNess is unknown again.
-		hs.serviceResponsive = PollStatusUnknown
-		hs.serviceResponseSize = math.NaN()
-		hs.serviceResponseDuration = 0
-		hs.serviceResponseTTB = 0
+		st.noResponse()
 	}
 
-	// Do cumulative counters
-	if hs.serviceChallengeable == PollStatusSuccess {
-		hs.ServiceRequestCount.WithLabelValues(MetricLabelSuccess).Inc()
-	} else {
-		hs.ServiceRequestCount.WithLabelValues(MetricLabelFailed).Inc()
-	}
-
-	if hs.serviceResponsive == PollStatusSuccess {
-		hs.ServiceRespondedCount.WithLabelValues(MetricLabelSuccess).Inc()
-	} else {
-		hs.ServiceRespondedCount.WithLabelValues(MetricLabelFailed).Inc()
-	}
-
-	if hs.serviceResponseTTB != 0 {
-		hs.ServiceResponseTimeToFirstByteCount.Add(float64(hs.serviceResponseTTB / time.Second))
-	}
-
+	st.countResults(&hs.ChallengeResponseMetricSet)
 	l.Debug("Finished HTTP poll")
 }
 
-var ErrTooManyRedirects = errors.New("Too many redirects")
+var (
+	ErrTooManyRedirects  = errors.New("Too many redirects")
+	ErrRedirectDowngrade = errors.New("redirect from HTTPS to plain HTTP refused")
+)
 
 // httpTLSConfig is a local struct used to pass TLS config parameters to the HTTP client creator function.
 // This is necessary because in the case of redirects to TLS enabled servers, we need to pass through
@@ -443,11 +399,22 @@ type httpTLSConfig struct {
 }
 
 // NewHTTPClient returns an HTTP client which talks over the already established
-// connection.
-func NewHTTPClient(conn *PollConnection, enableRedirects bool, maxRedirects int64, tlsOptions httpTLSConfig) (*http.Client, *atomic.Int64) {
+// connection. On a redirect to another host (or port), it drops the
+// Authorization header and the named headers (the check's own), so their
+// credentials go only where they were configured for.
+//
+//nolint:funlen,cyclop
+func NewHTTPClient(conn *PollConnection, enableRedirects bool, maxRedirects int64, tlsOptions httpTLSConfig, ownHeaders []string) (*http.Client, *atomic.Int64) {
 	redirectCount := atomic.NewInt64(0)
 	connectionUsed := atomic.NewBool(false)
 	clientDialer := conn.Dialer()
+	originalHost := ""
+	if remote, _, err := net.SplitHostPort(conn.RemoteAddr().String()); err == nil {
+		originalHost = remote
+	}
+	if tlsOptions.TLSServerNameIndication != nil {
+		originalHost = *tlsOptions.TLSServerNameIndication
+	}
 
 	dialContextFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		l := zap.L().With(
@@ -499,34 +466,31 @@ func NewHTTPClient(conn *PollConnection, enableRedirects bool, maxRedirects int6
 			InsecureSkipVerify: true, //nolint:gosec
 		}
 
+		// Use the check's SNI name for its own host, and the target's name for
+		// a redirect to any other.
 		tlsSNIName := ""
 		if tlsOptions.TLSServerNameIndication != nil {
 			tlsSNIName = *tlsOptions.TLSServerNameIndication
 		}
+		if host, _, err := net.SplitHostPort(addr); err == nil && host != originalHost && net.ParseIP(host) == nil {
+			tlsSNIName = host
+		}
 		tlsConfig.ServerName = tlsSNIName
 
 		tlsConn := tls.Client(conn, tlsConfig)
-		if err := tlsConn.Handshake(); err != nil {
-			return nil, err
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err //nolint:wrapcheck
 		}
 
 		// Execute a manual TLS certificate check. Log all steps since with redirects it
 		// might be interesting to see what we're checking.
 		hostcert := tlsConn.ConnectionState().PeerCertificates[0]
-		l.Debug("Host certificate",
-			zap.Int("chain_idx", 0),
-			zap.String("x509_subject", hostcert.Subject.CommonName),
-			zap.Strings("x509_dns_names", hostcert.DNSNames),
-			zap.Strings("x509_ip_addrs", lo.Map(hostcert.IPAddresses, func(ip net.IP, _ int) string { return ip.String() })))
+		logCertificate(l, 0, hostcert)
 
 		intermediates := x509.NewCertPool()
 		for idx, cert := range tlsConn.ConnectionState().PeerCertificates[1:] {
-			l.Debug("Intermediate Certificate",
-				zap.Int("chain_idx", idx+1),
-				zap.String("x509_subject", hostcert.Subject.CommonName),
-				zap.Strings("x509_dns_names", hostcert.DNSNames),
-				zap.Strings("x509_ip_addrs", lo.Map(hostcert.IPAddresses, func(ip net.IP, _ int) string { return ip.String() })))
-
+			logCertificate(l, idx+1, cert)
 			intermediates.AddCert(cert)
 		}
 
@@ -539,13 +503,15 @@ func NewHTTPClient(conn *PollConnection, enableRedirects bool, maxRedirects int6
 		if _, err := hostcert.Verify(opts); err != nil {
 			l.Debug("TLS verify failure", zap.Error(err))
 			if !tlsOptions.TLSVerifyFailOk {
-				return nil, err
+				_ = tlsConn.Close()
+				return nil, err //nolint:wrapcheck
 			}
 		}
 
 		if tlsOptions.TLSCertificatePin != nil {
 			if !tlsOptions.TLSCertificatePin.HasCert(hostcert) {
 				l.Debug("Connection failed due to TLS certificate pin not matching")
+				_ = tlsConn.Close()
 				return nil, errors.New("TLS certificate pin did not match")
 			}
 		}
@@ -556,20 +522,31 @@ func NewHTTPClient(conn *PollConnection, enableRedirects bool, maxRedirects int6
 
 	return &http.Client{
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 1 {
-				// Reset redirect count
-				redirectCount.Store(0)
-			}
-			// Increment the redirect count
-			redirectCount.Add(1)
+			// via holds the requests made so far, so this is the redirect count.
+			redirectCount.Store(int64(len(via)))
 			if !enableRedirects {
-				// But then terminate the loop
+				// Report the redirect response itself.
 				return http.ErrUseLastResponse
 			}
-			// Redirects allowed, let's continue
-			redirectsCount := redirectCount.Load()
-			if redirectsCount > maxRedirects {
-				return errors.Wrapf(ErrTooManyRedirects, "Stopped after %v redirects", redirectsCount)
+			if int64(len(via)) > maxRedirects {
+				return errors.Wrapf(ErrTooManyRedirects, "Stopped after %v redirects", maxRedirects)
+			}
+			if tlsOptions.TLSEnable {
+				// Requests go out as http:// over the poller's own TLS
+				// connection, so a relative redirect resolves to http:// as
+				// well: send it over TLS. An explicit http:// is a downgrade.
+				if location, err := url.Parse(req.Response.Header.Get("Location")); err == nil && location.Scheme == "http" {
+					return ErrRedirectDowngrade
+				}
+				if req.URL.Scheme == "http" {
+					req.URL.Scheme = "https"
+				}
+			}
+			if req.URL.Host != via[0].URL.Host {
+				req.Header.Del("Authorization")
+				for _, name := range ownHeaders {
+					req.Header.Del(name)
+				}
 			}
 			return nil
 		},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -19,6 +20,26 @@ var PollStatusUnknown = Status(math.NaN()) //nolint:gochecknoglobals
 
 const PollStatusSuccess = Status(float64(1))
 const PollStatusFailed = Status(float64(0))
+
+// atomicStatus is a Status that a poll can write while a scrape or the web UI
+// reads it.
+type atomicStatus struct {
+	bits atomic.Uint64
+}
+
+func newAtomicStatus(s Status) *atomicStatus {
+	a := &atomicStatus{}
+	a.Store(s)
+	return a
+}
+
+func (a *atomicStatus) Load() Status {
+	return Status(math.Float64frombits(a.bits.Load()))
+}
+
+func (a *atomicStatus) Store(s Status) {
+	a.bits.Store(math.Float64bits(float64(s)))
+}
 
 const MetricLabelSuccess = "successful"
 const MetricLabelFailed = "failed"
@@ -38,6 +59,27 @@ type PollConnection struct {
 	dialer   proxy.ContextDialer // dialer is the dialer instance used to make the original outbound connection
 	deadline time.Time           // deadline is the timeout set when the connection was originally opened
 	ctx      context.Context
+	cancel   context.CancelFunc // cancel releases ctx; called by Close
+}
+
+// Close closes the connection and releases its deadline context.
+func (p *PollConnection) Close() error {
+	if p.cancel != nil {
+		p.cancel()
+	}
+	return p.Conn.Close() //nolint:wrapcheck
+}
+
+// wrap returns a PollConnection over conn (a layer over this one's connection,
+// such as TLS) that carries this one's dialer, deadline and context.
+func (p *PollConnection) wrap(conn net.Conn) *PollConnection {
+	return &PollConnection{
+		Conn:     conn,
+		dialer:   p.dialer,
+		deadline: p.deadline,
+		ctx:      p.ctx,
+		cancel:   p.cancel,
+	}
 }
 
 // Deadline is the timeout set when the connection was originally opened.

@@ -31,7 +31,7 @@ type TLSService struct {
 	tlsRootCAs      *x509.CertPool            // Certificate pool to validate the service with
 	tlsPinMap       *config.TLSCertificateMap // TLS certificates which are considered pinned
 
-	statusTLS Status // tracks whether the current TLS status is verified
+	statusTLS *atomicStatus // tracks whether the current TLS status is verified
 
 	BasePoller
 }
@@ -39,7 +39,7 @@ type TLSService struct {
 func (s *TLSService) Status() Status {
 	if s.BasePoller.Status() == PollStatusSuccess {
 		// Port is Open. Check if certificate verified.
-		return s.statusTLS
+		return s.statusTLS.Load()
 	}
 	return s.BasePoller.Status()
 }
@@ -90,7 +90,19 @@ func (s *TLSService) doPoll() *PollConnection {
 	return conn
 }
 
-// Scrape TLS data from a dialed connection.
+// resetCertificateMetrics clears the certificate metrics, so they describe
+// only the certificate of the latest poll, if it got one. They are labelled
+// by the peer's common name, which the peer chooses: keeping old series
+// would let it create any number of them, and leave stale values behind.
+func (s *TLSService) resetCertificateMetrics() {
+	s.CertificateNotAfter.Reset()
+	s.CertificateNotBefore.Reset()
+	s.CertificateValid.Reset()
+	s.CertificateMatchesPin.Set(math.NaN())
+}
+
+// Scrape TLS data from a dialed connection. On failure it closes conn and
+// returns nil.
 func (s *TLSService) scrapeTLS(conn *PollConnection) *PollConnection {
 	s.log().Debug("Establish TLS connnection",
 		zap.String("tls_sni_name", s.tlsSniName),
@@ -99,27 +111,23 @@ func (s *TLSService) scrapeTLS(conn *PollConnection) *PollConnection {
 		ServerName:         s.tlsSniName,
 		InsecureSkipVerify: true, //nolint:gosec
 	}
-	tlsConn := tls.Client(conn, tlsConfig)
+	// TLS goes over the raw connection: closing the TLS connection mustn't
+	// release the poll's context, which the returned PollConnection owns.
+	tlsConn := tls.Client(conn.Conn, tlsConfig)
 	if err := tlsConn.Handshake(); err != nil {
-		s.statusTLS = PollStatusFailed
+		s.log().Debug("TLS handshake failed", zap.Error(err))
+		s.resetCertificateMetrics()
+		s.statusTLS.Store(PollStatusFailed)
+		_ = conn.Close()
 		return nil
 	}
 
 	hostcert := tlsConn.ConnectionState().PeerCertificates[0]
-	s.log().Debug("Host certificate",
-		zap.Int("chain_idx", 0),
-		zap.String("x509_subject", hostcert.Subject.CommonName),
-		zap.Strings("x509_dns_names", hostcert.DNSNames),
-		zap.Strings("x509_ip_addrs", lo.Map(hostcert.IPAddresses, func(ip net.IP, _ int) string { return ip.String() })))
+	logCertificate(s.log(), 0, hostcert)
 
 	intermediates := x509.NewCertPool()
 	for idx, cert := range tlsConn.ConnectionState().PeerCertificates[1:] {
-		s.log().Debug("Intermediate Certificate",
-			zap.Int("chain_idx", idx+1),
-			zap.String("x509_subject", hostcert.Subject.CommonName),
-			zap.Strings("x509_dns_names", hostcert.DNSNames),
-			zap.Strings("x509_ip_addrs", lo.Map(hostcert.IPAddresses, func(ip net.IP, _ int) string { return ip.String() })))
-
+		logCertificate(s.log(), idx+1, cert)
 		intermediates.AddCert(cert)
 	}
 
@@ -129,20 +137,19 @@ func (s *TLSService) scrapeTLS(conn *PollConnection) *PollConnection {
 		Roots:         s.tlsRootCAs,
 	}
 
+	s.resetCertificateMetrics()
+	status := PollStatusSuccess
 	if _, err := hostcert.Verify(opts); err != nil {
 		s.log().Debug("TLS verify failure", zap.Error(err))
 		s.CertificateValid.WithLabelValues(hostcert.Subject.CommonName).Set(0)
 		s.CertificateValidCount.WithLabelValues(MetricLabelFailed).Inc()
-		if s.tlsVerifyFailOk {
-			s.statusTLS = PollStatusSuccess
-		} else {
-			s.statusTLS = PollStatusFailed
+		if !s.tlsVerifyFailOk {
+			status = PollStatusFailed
 		}
 	} else {
 		s.log().Debug("TLS verify success")
 		s.CertificateValid.WithLabelValues(hostcert.Subject.CommonName).Set(1)
 		s.CertificateValidCount.WithLabelValues(MetricLabelSuccess).Inc()
-		s.statusTLS = PollStatusSuccess
 	}
 
 	s.CertificateNotAfter.WithLabelValues(hostcert.Subject.CommonName).Set(float64(hostcert.NotAfter.Unix()))
@@ -152,20 +159,23 @@ func (s *TLSService) scrapeTLS(conn *PollConnection) *PollConnection {
 		if s.tlsPinMap.HasCert(hostcert) {
 			s.log().Debug("Set status okay due to pinned certificate matching")
 			s.CertificateMatchesPin.Set(1)
-			s.statusTLS = PollStatusSuccess
+			status = PollStatusSuccess
 		} else {
 			s.log().Debug("Set status failed due to pinned certificate NOT matching")
 			s.CertificateMatchesPin.Set(0)
-			s.statusTLS = PollStatusFailed
+			status = PollStatusFailed
 		}
-	} else {
-		s.CertificateMatchesPin.Set(math.NaN())
 	}
+	s.statusTLS.Store(status)
 
-	return &PollConnection{
-		Conn:     tlsConn,
-		dialer:   conn.dialer,
-		deadline: conn.deadline,
-		ctx:      conn.ctx,
-	}
+	return conn.wrap(tlsConn)
+}
+
+// logCertificate logs a certificate of a peer's chain at debug level.
+func logCertificate(l *zap.Logger, chainIdx int, cert *x509.Certificate) {
+	l.Debug("Peer certificate",
+		zap.Int("chain_idx", chainIdx),
+		zap.String("x509_subject", cert.Subject.CommonName),
+		zap.Strings("x509_dns_names", cert.DNSNames),
+		zap.Strings("x509_ip_addrs", lo.Map(cert.IPAddresses, func(ip net.IP, _ int) string { return ip.String() })))
 }

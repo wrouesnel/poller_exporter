@@ -3,13 +3,13 @@ package pollers
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"time"
 
 	connect_proxy_scheme "github.com/wrouesnel/go.connect-proxy-scheme"
 
-	"github.com/samber/lo"
 	"golang.org/x/net/proxy"
 
 	"github.com/pkg/errors"
@@ -28,7 +28,7 @@ func init() {
 type BasicService struct {
 	labels prometheus.Labels
 
-	portOpen Status // Was the port successfully accessed?
+	portOpen *atomicStatus // Was the port successfully accessed?
 
 	PortOpen      prometheus.Gauge       // Port open metric
 	PortOpenCount *prometheus.CounterVec // Cumulative number of port open checks
@@ -46,7 +46,7 @@ func (s *BasicService) Port() uint64 {
 }
 
 func (s *BasicService) Status() Status {
-	return s.portOpen
+	return s.portOpen.Load()
 }
 
 func (s *BasicService) Host() *Host {
@@ -62,7 +62,7 @@ func (s *BasicService) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (s *BasicService) Collect(ch chan<- prometheus.Metric) {
-	s.PortOpen.Set(float64(s.portOpen))
+	s.PortOpen.Set(float64(s.portOpen.Load()))
 	s.PortOpen.Collect(ch)
 }
 
@@ -100,7 +100,7 @@ func NewBasicService(host *Host, opts config.BasicServiceConfig, constantLabels 
 	newBasicService := &BasicService{
 		labels:   constantLabels,
 		host:     host,
-		portOpen: PollStatusUnknown,
+		portOpen: newAtomicStatus(PollStatusUnknown),
 		PortOpen: prometheus.NewGauge(
 			prometheus.GaugeOpts{
 				Namespace:   Namespace,
@@ -181,9 +181,11 @@ func NewBasicService(host *Host, opts config.BasicServiceConfig, constantLabels 
 			tlsSniName:      tlsSniName,
 			tlsRootCAs:      opts.TLSCACerts.CertPool,
 			tlsPinMap:       opts.TLSCertificatePin,
+			statusTLS:       newAtomicStatus(PollStatusUnknown),
 			BasePoller:      poller,
 		}
-		poller = BasePoller(&newSSLservice) // Turn the SSL service into a Poller
+		newSSLservice.CertificateMatchesPin.Set(math.NaN()) // unknown until polled
+		poller = BasePoller(&newSSLservice)                 // Turn the SSL service into a Poller
 	}
 
 	return poller
@@ -210,10 +212,10 @@ func (s *BasicService) doPoll() *PollConnection {
 	conn, err := s.dialAndScrape()
 	if err != nil {
 		l.Info("Error", zap.String("error", err.Error()))
-		s.portOpen = PollStatusFailed
+		s.portOpen.Store(PollStatusFailed)
 	} else {
 		l.Info("Success")
-		s.portOpen = PollStatusSuccess
+		s.portOpen.Store(PollStatusSuccess)
 	}
 
 	return conn
@@ -228,40 +230,19 @@ func (s *BasicService) dialAndScrape() (*PollConnection, error) {
 
 	// Set absolute deadline
 	deadline := time.Now().Add(time.Duration(s.config.Timeout))
-	// Build context for deadline
-	//nolint:govet
+
+	dialer, err := s.dialer()
+	if err != nil {
+		return nil, errors.Wrap(err, "dialAndScrape failed")
+	}
+
+	// The context lives as long as the connection: PollConnection.Close
+	// releases it.
 	ctx, ctxCancel := context.WithDeadline(context.Background(), deadline)
 
-	var err error
-	var proxyDialer proxy.Dialer
-	switch s.config.Proxy {
-	case config.ProxyEnvironment:
-		l.Debug("Using proxy settings from the environment")
-		proxyDialer = proxy.FromEnvironment()
-	case config.ProxyDirect:
-		l.Debug("Direct connection")
-		proxyDialer = proxy.Direct
-	default:
-		// config has already checked this URL and we don't want to overdesign it
-		proxyURL := lo.Must(url.Parse(s.config.Proxy))
-		proxyURL = withProxyAuth(proxyURL, s.config.ProxyAuth)
-		l.Debug("Explicit proxy configured", zap.String("proxy", proxyURL.Redacted()))
-		// proxy package handles default specification
-		proxyDialer = lo.Must(proxy.FromURL(proxyURL, proxy.Direct))
-	}
-
-	dialer := proxyDialer.(proxy.ContextDialer) //nolint: forcetypeassert
-
-	var conn net.Conn
-	conn, err = dialer.DialContext(ctx, s.config.Protocol, fmt.Sprintf("%s:%d", s.Host().Hostname, s.Port()))
+	conn, err := dialer.DialContext(ctx, s.config.Protocol, net.JoinHostPort(s.Host().Hostname, fmt.Sprintf("%d", s.Port())))
 	if err != nil {
-		s.portOpen = PollStatusFailed
-	} else {
-		s.portOpen = PollStatusSuccess
-	}
-
-	if conn == nil {
-		ctxCancel() // Pre-cancel the context
+		ctxCancel()
 		return nil, errors.Wrap(err, "dialAndScrape failed")
 	}
 
@@ -270,14 +251,46 @@ func (s *BasicService) dialAndScrape() (*PollConnection, error) {
 		l.Error("Error setting deadline for connection", zap.Error(err))
 	}
 
-	// govet will flag this as a lost context, but this is just how poller_exporter works.
-	//nolint:govet,containedctx,nolintlint
 	return &PollConnection{
 		Conn:     conn,
 		dialer:   dialer,
 		deadline: deadline,
 		ctx:      ctx,
+		cancel:   ctxCancel,
 	}, nil
+}
+
+// dialer returns the dialer for the service's proxy setting.
+func (s *BasicService) dialer() (proxy.ContextDialer, error) {
+	l := s.log()
+	var proxyDialer proxy.Dialer
+	switch s.config.Proxy {
+	case config.ProxyEnvironment:
+		l.Debug("Using proxy settings from the environment")
+		proxyDialer = proxy.FromEnvironment()
+	case config.ProxyDirect, "":
+		l.Debug("Direct connection")
+		proxyDialer = proxy.Direct
+	default:
+		// Config loading has already validated the URL; this only guards
+		// against a config built some other way.
+		proxyURL, err := url.Parse(s.config.Proxy)
+		if err != nil {
+			return nil, errors.Wrap(err, "invalid proxy URL")
+		}
+		proxyURL = withProxyAuth(proxyURL, s.config.ProxyAuth)
+		l.Debug("Explicit proxy configured", zap.String("proxy", proxyURL.Redacted()))
+		proxyDialer, err = proxy.FromURL(proxyURL, proxy.Direct)
+		if err != nil {
+			return nil, errors.Wrap(err, "unsupported proxy")
+		}
+	}
+
+	dialer, ok := proxyDialer.(proxy.ContextDialer)
+	if !ok {
+		return nil, errors.Errorf("proxy dialer %T does not support contexts", proxyDialer)
+	}
+	return dialer, nil
 }
 
 func (s *BasicService) log() *zap.Logger {

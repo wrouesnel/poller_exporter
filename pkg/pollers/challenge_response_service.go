@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/wrouesnel/poller_exporter/pkg/cachedconstants"
@@ -171,10 +172,9 @@ func NewChallengeResponseMetricSet(constantLabels prometheus.Labels) ChallengeRe
 	return metricSet
 }
 
-// ChallengeResponseService implements a bare challenge-response service.
-type ChallengeResponseService struct {
-	ChallengeResponseMetricSet
-
+// challengeResponseState is the outcome of a challenge-response poll. A poll
+// builds one, then publishes it whole, so a scrape never sees half a poll.
+type challengeResponseState struct {
 	serviceChallengeable     Status        // Service can be successfully challenged
 	serviceChallengeSize     float64       // Number of bytes sent to the service
 	serviceChallengeStart    time.Time     // Time the service challenge began
@@ -185,9 +185,84 @@ type ChallengeResponseService struct {
 	serviceResponsive       Status        // Service responds when challenged
 	serviceResponseSize     float64       // Number of bytes service responded with
 	serviceResponseDuration time.Duration // Duration to receive total response (upto MaxBytes)
+}
+
+// noResponse marks the response as not looked for.
+func (st *challengeResponseState) noResponse() {
+	st.serviceResponsive = PollStatusUnknown
+	st.serviceResponseSize = math.NaN()
+	st.serviceResponseDuration = 0
+	st.serviceResponseTTB = 0
+}
+
+// noChallenge marks the challenge as not sent.
+func (st *challengeResponseState) noChallenge() {
+	st.serviceChallengeable = PollStatusUnknown
+	st.serviceChallengeSize = math.NaN()
+	st.serviceChallengeDuration = 0
+}
+
+// setMetrics sets the metric set's gauges from the state.
+func (st *challengeResponseState) setMetrics(crms *ChallengeResponseMetricSet) {
+	crms.ServiceChallengeStartTimeStamp.Set(float64(st.serviceChallengeStart.Unix()))
+	crms.ServiceRequestSuccessful.Set(float64(st.serviceChallengeable))
+	crms.ServiceRequestSize.Set(st.serviceChallengeSize)
+	crms.ServiceChallengeTime.Set(microsecondsOrNaN(st.serviceChallengeDuration))
+	crms.ServiceResponseTimeToFirstByte.Set(microsecondsOrNaN(st.serviceResponseTTB))
+	crms.ServiceRespondedSuccessfully.Set(float64(st.serviceResponsive))
+	crms.ServiceResponseSize.Set(st.serviceResponseSize)
+	crms.ServiceResponseDuration.Set(microsecondsOrNaN(st.serviceResponseDuration))
+}
+
+// countResults adds the state's outcome to the metric set's counters.
+func (st *challengeResponseState) countResults(crms *ChallengeResponseMetricSet) {
+	if st.serviceChallengeable == PollStatusSuccess {
+		crms.ServiceRequestCount.WithLabelValues(MetricLabelSuccess).Inc()
+	} else {
+		crms.ServiceRequestCount.WithLabelValues(MetricLabelFailed).Inc()
+	}
+
+	if st.serviceResponsive == PollStatusSuccess {
+		crms.ServiceRespondedCount.WithLabelValues(MetricLabelSuccess).Inc()
+	} else {
+		crms.ServiceRespondedCount.WithLabelValues(MetricLabelFailed).Inc()
+	}
+
+	if st.serviceResponseTTB != 0 {
+		crms.ServiceResponseTimeToFirstByteCount.Add(st.serviceResponseTTB.Seconds())
+	}
+}
+
+// microsecondsOrNaN returns d in microseconds, or NaN for 0: nothing takes
+// no time, so 0 means it wasn't measured.
+func microsecondsOrNaN(d time.Duration) float64 {
+	if d == 0 {
+		return math.NaN()
+	}
+	return float64(d / time.Microsecond)
+}
+
+// ChallengeResponseService implements a bare challenge-response service.
+type ChallengeResponseService struct {
+	ChallengeResponseMetricSet
+
+	mu    sync.Mutex
+	state challengeResponseState
 
 	config config.ChallengeResponseConfig
 	BasePoller
+}
+
+func (crs *ChallengeResponseService) getState() challengeResponseState {
+	crs.mu.Lock()
+	defer crs.mu.Unlock()
+	return crs.state
+}
+
+func (crs *ChallengeResponseService) setState(st challengeResponseState) {
+	crs.mu.Lock()
+	defer crs.mu.Unlock()
+	crs.state = st
 }
 
 func NewChallengeResponseService(host *Host, opts config.ChallengeResponseConfig) *ChallengeResponseService {
@@ -204,17 +279,13 @@ func NewChallengeResponseService(host *Host, opts config.ChallengeResponseConfig
 	newService := ChallengeResponseService{
 		ChallengeResponseMetricSet: NewChallengeResponseMetricSet(constantLabels),
 
-		serviceChallengeable: PollStatusUnknown,
-		serviceResponsive:    PollStatusUnknown,
+		state: challengeResponseState{
+			serviceChallengeable: PollStatusUnknown,
+			serviceResponsive:    PollStatusUnknown,
+		},
 
 		BasePoller: basePoller,
 		config:     opts,
-
-		serviceChallengeSize:     0,
-		serviceChallengeDuration: 0,
-		serviceResponseTTB:       0,
-		serviceResponseSize:      0,
-		serviceResponseDuration:  0,
 	}
 
 	return &newService
@@ -236,12 +307,13 @@ func (crs *ChallengeResponseService) Status() Status {
 		return crs.BasePoller.Status()
 	}
 
+	st := crs.getState()
 	if crs.isReader() {
-		return crs.serviceResponsive
+		return st.serviceResponsive
 	}
 
 	if crs.isWriter() {
-		return crs.serviceChallengeable
+		return st.serviceChallengeable
 	}
 
 	return crs.BasePoller.Status()
@@ -259,33 +331,8 @@ func (crs *ChallengeResponseService) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (crs *ChallengeResponseService) Collect(ch chan<- prometheus.Metric) {
-	// Request Start
-	crs.ServiceChallengeStartTimeStamp.Set(float64(crs.serviceChallengeStart.Unix()))
-
-	// Request metrics
-	crs.ServiceRequestSuccessful.Set(float64(crs.serviceChallengeable))
-	crs.ServiceRequestSize.Set(crs.serviceChallengeSize)
-	if crs.serviceChallengeDuration != 0 { // Nothing should take 0 nanoseconds
-		crs.ServiceChallengeTime.Set(float64(crs.serviceChallengeDuration / time.Microsecond))
-	} else {
-		crs.ServiceChallengeTime.Set(math.NaN())
-	}
-
-	// Response
-	if crs.serviceResponseTTB != 0 { // Nothing should take 0 nanoseconds
-		crs.ServiceResponseTimeToFirstByte.Set(float64(crs.serviceResponseTTB / time.Microsecond))
-	} else {
-		crs.ServiceResponseTimeToFirstByte.Set(math.NaN())
-	}
-
-	// Counters
-	crs.ServiceRespondedSuccessfully.Set(float64(crs.serviceResponsive))
-	crs.ServiceResponseSize.Set(crs.serviceResponseSize)
-	if crs.serviceResponseDuration != 0 { // Nothing should take 0 nanoseconds
-		crs.ServiceResponseDuration.Set(float64(crs.serviceResponseDuration / time.Microsecond))
-	} else {
-		crs.ServiceResponseDuration.Set(math.NaN())
-	}
+	st := crs.getState()
+	st.setMetrics(&crs.ChallengeResponseMetricSet)
 
 	// Collect metric set
 	crs.ChallengeResponseMetricSet.Collect(ch)
@@ -293,79 +340,44 @@ func (crs *ChallengeResponseService) Collect(ch chan<- prometheus.Metric) {
 	crs.BasePoller.Collect(ch)
 }
 
-//nolint:funlen
 func (crs *ChallengeResponseService) doPoll() net.Conn {
 	// Call the parent poller (TLS or basic service)
 	conn := crs.BasePoller.doPoll()
 
+	var st challengeResponseState
 	// If no connection after poll, set metrics to fail statuses and exit.
 	if conn == nil {
-		crs.serviceChallengeable = PollStatusUnknown
-		crs.serviceChallengeSize = math.NaN()
-		crs.serviceChallengeDuration = 0
-
-		crs.serviceResponsive = PollStatusUnknown
-		crs.serviceResponseSize = math.NaN()
-		crs.serviceResponseDuration = 0
+		st.noChallenge()
+		st.noResponse()
+		crs.setState(st)
 		return nil
 	}
 
-	crs.serviceChallengeStart = time.Now()
+	st.serviceChallengeStart = time.Now()
 	switch {
 	case crs.isWriter():
-		crs.serviceChallengeSize, crs.serviceChallengeable = crs.Challenge(conn) // Sets crs.serviceChallengeSize
-		crs.serviceChallengeDuration = time.Since(crs.serviceChallengeStart)
-		if crs.isReader() {
-			if crs.serviceChallengeable == PollStatusSuccess {
-				crs.serviceResponsive, crs.serviceResponseSize, crs.serviceResponseTTB = TryReadMatch(conn, &crs.config)
-				crs.serviceResponseDuration = time.Since(crs.serviceChallengeStart)
-			} else {
-				crs.serviceResponsive = PollStatusFailed
-				crs.serviceResponseDuration = 0
-				crs.serviceResponseSize = 0
-				crs.serviceResponseTTB = 0
-			}
-		} else {
-			crs.serviceResponsive = PollStatusUnknown
-			crs.serviceResponseSize = math.NaN()
-			crs.serviceResponseDuration = 0
-			crs.serviceResponseTTB = 0
+		st.serviceChallengeSize, st.serviceChallengeable = crs.Challenge(conn)
+		st.serviceChallengeDuration = time.Since(st.serviceChallengeStart)
+		switch {
+		case !crs.isReader():
+			st.noResponse()
+		case st.serviceChallengeable == PollStatusSuccess:
+			st.serviceResponsive, st.serviceResponseSize, st.serviceResponseTTB = TryReadMatch(conn, &crs.config)
+			st.serviceResponseDuration = time.Since(st.serviceChallengeStart)
+		default:
+			st.serviceResponsive = PollStatusFailed
 		}
 	case crs.isReader():
-		crs.serviceChallengeable = PollStatusUnknown
-		crs.serviceChallengeSize = math.NaN()
-		crs.serviceChallengeDuration = 0
-
-		crs.serviceResponsive, crs.serviceResponseSize, crs.serviceResponseTTB = TryReadMatch(conn, &crs.config)
-		crs.serviceResponseDuration = time.Since(crs.serviceChallengeStart)
+		st.noChallenge()
+		st.serviceResponsive, st.serviceResponseSize, st.serviceResponseTTB = TryReadMatch(conn, &crs.config)
+		st.serviceResponseDuration = time.Since(st.serviceChallengeStart)
 	default:
-		crs.serviceChallengeable = PollStatusUnknown
-		crs.serviceChallengeSize = math.NaN()
-		crs.serviceChallengeDuration = 0
-
-		crs.serviceResponseTTB = 0
-
-		crs.serviceResponsive = PollStatusUnknown
-		crs.serviceResponseSize = math.NaN()
-		crs.serviceResponseDuration = 0
+		st.noChallenge()
+		st.noResponse()
 	}
 
-	// Do cumulative counters
-	if crs.serviceChallengeable == PollStatusSuccess {
-		crs.ServiceRequestCount.WithLabelValues(MetricLabelSuccess).Inc()
-	} else {
-		crs.ServiceRequestCount.WithLabelValues(MetricLabelFailed).Inc()
-	}
-
-	if crs.serviceResponsive == PollStatusSuccess {
-		crs.ServiceRespondedCount.WithLabelValues(MetricLabelSuccess).Inc()
-	} else {
-		crs.ServiceRespondedCount.WithLabelValues(MetricLabelFailed).Inc()
-	}
-
-	if crs.serviceResponseTTB != 0 {
-		crs.ServiceResponseTimeToFirstByteCount.Add(float64(crs.serviceResponseTTB / time.Second))
-	}
+	st.countResults(&crs.ChallengeResponseMetricSet)
+	crs.setState(st)
 
 	crs.log().Debug("Finished challenge_response poll.")
 	return conn
@@ -404,74 +416,55 @@ func (crs *ChallengeResponseService) Challenge(conn io.Writer) (float64, Status)
 	return float64(challengeBytes), PollStatusSuccess
 }
 
-//nolint:funlen
+// TryReadMatch reads from conn until the response matches, the connection
+// closes or fails (such as at its deadline), or max_bytes have been read
+// (0 for no limit). It returns whether it matched, the number of bytes read,
+// and the time to the first byte.
 func TryReadMatch(conn io.Reader, config *config.ChallengeResponseConfig) (Status, float64, time.Duration) {
 	l := zap.L()
-	// Read the response literal
-	var nTotalBytes uint64
-	var nbytes int
-	var err error
-	var allBytes []byte
-	currentBytes := make([]byte, cachedconstants.PageSize())
 
-	// Read bytes until the response can be matched or timeout.
-	serviceResponded := PollStatusFailed
-
-	// Wait for the first byte
-	startWaitTFB := time.Now()
-	var serviceResponseTTB time.Duration
-	firstByte := make([]byte, 1)
-	nbytes, err = conn.Read(firstByte)
-	nTotalBytes += uint64(nbytes)
-	allBytes = append(allBytes, firstByte...)
-	if err != nil {
-		serviceResponseTTB = 0
-		l.Info("Connection error doing ChallengeResponse check", zap.Error(err))
-		return serviceResponded, float64(nTotalBytes), serviceResponseTTB
+	var matches func([]byte) bool
+	switch {
+	case config.ResponseRegex != nil:
+		matches = config.ResponseRegex.Match
+	case config.ResponseBinary != nil:
+		matches = func(b []byte) bool { return bytes.HasPrefix(b, config.ResponseBinary) }
+	case config.ResponseLiteral != nil:
+		literal := []byte(*config.ResponseLiteral)
+		matches = func(b []byte) bool { return bytes.HasPrefix(b, literal) }
+	default:
+		return PollStatusUnknown, 0, 0
 	}
-	serviceResponseTTB = time.Since(startWaitTFB)
+
+	var allBytes []byte
+	readBuf := make([]byte, cachedconstants.PageSize())
+	var serviceResponseTTB time.Duration
+	startWaitTFB := time.Now()
 
 	for {
-		nbytes, err = conn.Read(currentBytes)
-		nTotalBytes += uint64(nbytes)
-		allBytes = append(allBytes, currentBytes...)
+		nbytes, err := conn.Read(readBuf)
+		if nbytes > 0 && serviceResponseTTB == 0 {
+			serviceResponseTTB = time.Since(startWaitTFB)
+		}
+		allBytes = append(allBytes, readBuf[:nbytes]...)
 
-		// Try and match.
-		//nolint:nestif
-		if config.ResponseRegex != nil {
-			if config.ResponseRegex.Match(allBytes) {
-				serviceResponded = PollStatusSuccess
-				l.Debug("Matched regex", zap.Uint64("bytes_till_match", nTotalBytes))
-
-				break
-			}
-		} else {
-			var bytePrefix []byte
-			if config.ResponseBinary != nil {
-				bytePrefix = config.ResponseBinary
-			} else {
-				bytePrefix = []byte(*config.ResponseLiteral)
-			}
-
-			if bytes.HasPrefix(allBytes, bytePrefix) {
-				serviceResponded = PollStatusSuccess
-				l.Debug("Matched byte literal", zap.Uint64("bytes_till_match", nTotalBytes))
-				break
-			}
+		if matches(allBytes) {
+			l.Debug("Matched response", zap.Int("bytes_till_match", len(allBytes)))
+			return PollStatusSuccess, float64(len(allBytes)), serviceResponseTTB
 		}
 
 		if err != nil {
-			l.Info("Connection error doing ChallengeResponse check:", zap.Error(err))
+			l.Info("Connection error doing ChallengeResponse check", zap.Error(err))
 			break
 		}
 
-		if nTotalBytes >= config.MaxBytes {
-			l.Info("Maximum read bytes exceeded during check: read",
-				zap.Uint64("bytes_read_without_match", nTotalBytes),
+		if config.MaxBytes > 0 && uint64(len(allBytes)) >= config.MaxBytes {
+			l.Info("Maximum read bytes exceeded during check",
+				zap.Int("bytes_read_without_match", len(allBytes)),
 				zap.Uint64("max_bytes_till_fail", config.MaxBytes))
 			break
 		}
 	}
 
-	return serviceResponded, float64(nTotalBytes), serviceResponseTTB
+	return PollStatusFailed, float64(len(allBytes)), serviceResponseTTB
 }
