@@ -81,13 +81,15 @@ func TestNoAuthConfigured(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	handler, err := auth.SetupAuthHandler(&config.AuthConfig{}, next)
-	if err != nil {
-		t.Fatalf("SetupAuthHandler: %v", err)
-	}
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	if rec.Code != http.StatusOK {
-		t.Errorf("status %d, want %d", rec.Code, http.StatusOK)
+	for name, cfg := range map[string]*config.AuthConfig{"no credentials": {}, "no auth section": nil} {
+		handler, err := auth.SetupAuthHandler(cfg, next)
+		if err != nil {
+			t.Fatalf("%s: SetupAuthHandler: %v", name, err)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s: status %d, want %d", name, rec.Code, http.StatusOK)
+		}
 	}
 }

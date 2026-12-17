@@ -21,9 +21,7 @@ var (
 )
 
 // basicValidator generates a basic auth validator function from the supplied map.
-//
-//nolint:unparam
-func basicValidator(userMap map[string][]string) (basic.AuthenticateFunc, error) {
+func basicValidator(userMap map[string][]string) basic.AuthenticateFunc {
 	return func(ctx context.Context, r *http.Request, username, password string) (auth.Info, error) {
 		storedPasswords, ok := userMap[username]
 		if !ok {
@@ -39,7 +37,7 @@ func basicValidator(userMap map[string][]string) (basic.AuthenticateFunc, error)
 			return auth.NewDefaultUser(username, username, nil, nil), nil
 		}
 		return nil, ErrInvalidCredentials
-	}, nil
+	}
 }
 
 func passthru(next http.Handler) http.HandlerFunc {
@@ -76,12 +74,7 @@ func SetupAuthHandler(config *config.AuthConfig, next http.Handler) (http.Handle
 		return nil, ErrNoUsableCredentials
 	}
 
-	validator, err := basicValidator(authMap)
-	if err != nil {
-		return nil, errors.Wrap(err, "basic validator configuration failed")
-	}
-
-	strategy := union.New(basic.New(validator))
+	strategy := union.New(basic.New(basicValidator(authMap)))
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		l.Debug("Authentication Middleware")
