@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/samber/lo"
 	"github.com/wrouesnel/multihttp" //nolint: typecheck
@@ -231,9 +232,7 @@ func main() {
 
 	webCtx, webCancel := context.WithCancel(ctx)
 
-	listeners, errCh, listenerErr := multihttp.Listen(lo.Map(cfg.Web.Listen, func(t config.URL, _ int) string {
-		return t.String()
-	}), handler)
+	listeners, errCh, listenerErr := multihttp.Listen(listenAddresses(cfg.Web), handler)
 	if listenerErr != nil {
 		appLog.Fatal("Error setting up listeners", zap.Error(listenerErr))
 	}
@@ -268,4 +267,20 @@ func main() {
 		os.Exit(1)
 	}
 	appLog.Info("Exiting")
+}
+
+// listenAddresses returns the listen addresses with web.read_header_timeout
+// applied to each that doesn't set its own: without one, a client can hold a
+// connection open forever by never finishing its request headers.
+func listenAddresses(web *config.WebConfig) []string {
+	return lo.Map(web.Listen, func(t config.URL, _ int) string {
+		if web.ReadHeaderTimeout <= 0 || t.Query().Has("readheadertimeout") {
+			return t.String()
+		}
+		u := *t.URL
+		q := u.Query()
+		q.Set("readheadertimeout", time.Duration(web.ReadHeaderTimeout).String())
+		u.RawQuery = q.Encode()
+		return u.String()
+	})
 }
