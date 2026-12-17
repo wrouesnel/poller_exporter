@@ -6,162 +6,217 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"html/template"
+	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
-	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/alecthomas/kong"
+	"github.com/eknkc/amber"
+	"github.com/julienschmidt/httprouter"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/samber/lo"
 	"github.com/wrouesnel/multihttp" //nolint: typecheck
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/wrouesnel/poller_exporter/assets"
 	"github.com/wrouesnel/poller_exporter/pkg/config"
 	"github.com/wrouesnel/poller_exporter/pkg/middleware/auth"
 	"github.com/wrouesnel/poller_exporter/pkg/pollers"
 	"github.com/wrouesnel/poller_exporter/version"
-
-	"github.com/alecthomas/kong"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"go.uber.org/zap/zapcore"
-
-	"github.com/eknkc/amber"
-	"github.com/julienschmidt/httprouter"
-	"github.com/prometheus/client_golang/prometheus"
-
-	"go.uber.org/zap"
 )
 
-//nolint:gochecknoglobals
-var CLI struct {
+type options struct {
 	Version   kong.VersionFlag `help:"Show version number"`
-	LogLevel  string           `default:"info"             enum:"debug,info,warning,error" help:"Logging Level"`
-	LogFormat string           `default:"console"          enum:"console,json"             help:"Logging format"`
-
-	//Web struct {
-	//	TelemetryPath     string        `help:"Path under which to expose metrics" default:"/metrics"`
-	//	ListenAddress     string        `help:"Address on which to expose metrics and web interface" default:":9115"`
-	//	ReadHeaderTimeout time.Duration `help:"Timeout for header read to the server" default:"1s"`
-	//} `embed:"" prefix:"web."`
-	Config string `default:"poller_exporter.yml" help:"File to load poller config from"`
-
-	//Collector struct {
-	//	Icmp   struct {
-	//		Disable bool `help:"Ignore ICMP pings checks of host status (useful if not running as root/CAP_SYS_ADMIN)"`
-	//	} `embed:"" prefix:"icmp"`
-	//	MaxConnections int `help:"Maximum number of hosts to poll simultaneously (-1 for no limit)" default:"50"`
-	//} `embed:"" prefix:"collector."`
+	LogLevel  string           `default:"info"                enum:"debug,info,warning,error"        help:"Logging Level"`
+	LogFormat string           `default:"console"             enum:"console,json"                    help:"Logging format"`
+	Config    string           `default:"poller_exporter.yml" help:"File to load poller config from"`
 }
 
-// MustCompile compiles the templates out of embed.FS.
-func MustCompile(filename string) *template.Template {
-	amberTmpl, err := assets.Assets.ReadFile(strings.Join([]string{"web", filename}, "/"))
-	if err != nil {
-		panic(err)
-	}
-	return amber.MustCompile(string(amberTmpl), amber.Options{
-		PrettyPrint:       true,
-		LineNumbers:       false,
-		VirtualFilesystem: nil,
-	})
-}
+// exit ends the process. Tests replace it.
+var exit = os.Exit //nolint:gochecknoglobals
 
-//nolint:funlen,cyclop
 func main() {
-	vars := kong.Vars{}
-	vars["version"] = version.Version
-	kongParser, err := kong.New(&CLI, vars)
-	if err != nil {
-		panic(err)
+	ctx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		zap.L().Info("Caught signal - exiting", zap.String("signal", sig.String()))
+		cancel()
+	}()
+	exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// run runs the exporter with the given command line until ctx is done or a
+// listener fails, and returns the exit code.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	var opts options
+	exitCode := -1
+	// The struct is fixed, so this can't fail.
+	parser := lo.Must(kong.New(&opts,
+		kong.Vars{"version": version.Version},
+		kong.Writers(stdout, stderr),
+		kong.Exit(func(code int) {
+			if exitCode < 0 {
+				exitCode = code
+			}
+		}),
+	))
+	_, err := parser.Parse(args)
+	parser.FatalIfErrorf(err)
+	if exitCode >= 0 {
+		// --help, --version or a usage error.
+		return exitCode
 	}
 
-	_, err = kongParser.Parse(os.Args[1:])
-	kongParser.FatalIfErrorf(err)
-
-	// Configure logging
+	// Configure logging. Kong has checked both options against the values
+	// zap accepts.
 	logConfig := zap.NewProductionConfig()
-	logConfig.Encoding = CLI.LogFormat
+	logConfig.Encoding = opts.LogFormat
 	var logLevel zapcore.Level
-	if err := logLevel.UnmarshalText([]byte(CLI.LogLevel)); err != nil {
-		panic(err)
-	}
+	lo.Must0(logLevel.UnmarshalText([]byte(opts.LogLevel)))
 	logConfig.Level = zap.NewAtomicLevelAt(logLevel)
-
-	log, err := logConfig.Build()
-	if err != nil {
-		panic(err)
-	}
+	log := lo.Must(logConfig.Build())
 
 	// Replace the global logger to enable logging
 	zap.ReplaceGlobals(log)
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	ctx, cancelFn := context.WithCancel(context.Background())
-	go func() {
-		sig := <-sigCh
-		log.Info("Caught signal - exiting", zap.String("signal", sig.String()))
-		cancelFn()
-	}()
+	return serve(ctx, log.With(zap.String("config_file", opts.Config)), opts.Config)
+}
 
-	appLog := log.With(zap.String("config_file", CLI.Config))
-
-	log.Info("Parsing configuration")
-	configBytes, err := os.ReadFile(CLI.Config)
+// serve loads the config file, starts polling and serving, and waits until
+// ctx is done or a listener fails. It returns the exit code.
+func serve(ctx context.Context, appLog *zap.Logger, configFile string) int {
+	appLog.Info("Parsing configuration")
+	configBytes, err := os.ReadFile(configFile)
 	if err != nil {
-		log.Fatal("Error loading config", zap.Error(err))
+		appLog.Error("Error loading config", zap.Error(err))
+		return 1
 	}
 
 	cfg, err := config.Load(configBytes)
 	if err != nil {
-		log.Fatal("Error loading config", zap.Error(err))
+		appLog.Error("Error loading config", zap.Error(err))
+		return 1
 	}
 
-	sanitizedCfg, err := config.LoadAndSanitizeConfig(configBytes)
+	// Load has parsed the same bytes.
+	sanitizedCfg := lo.Must(config.LoadAndSanitizeConfig(configBytes))
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}), //nolint:exhaustruct
+	)
+
+	appLog.Info("Initialize the host pollers")
+	monitoredHosts := setupHosts(cfg, registry)
+
+	handler, err := auth.SetupAuthHandler(cfg.Web.Auth, newRouter(cfg.Web.TelemetryPath, registry, sanitizedCfg, monitoredHosts))
 	if err != nil {
-		log.Fatal("Error loading config", zap.Error(err))
+		appLog.Error("Failed while setting up authenticator handler", zap.Error(err))
+		return 1
 	}
 
-	appLog.Debug("Compiling index template")
-	tmpl := MustCompile("templates/index.amber")
+	listeners, errCh, err := multihttp.Listen(listenAddresses(cfg.Web), handler)
+	if err != nil {
+		appLog.Error("Error setting up listeners", zap.Error(err))
+		return 1
+	}
 
-	appLog.Debug("Setup web UI")
+	startPolling(cfg, monitoredHosts)
+
+	return waitForShutdown(ctx, appLog, listeners, errCh)
+}
+
+// setupHosts creates the hosts' pollers and registers their metrics.
+func setupHosts(cfg *config.Config, registry prometheus.Registerer) []*pollers.Host {
+	// We don't allow duplicate hosts, but also don't want to fail just due
+	// to a typo, so keep track and skip duplicates here.
+	seenHosts := make(map[string]bool)
+
+	// The status checker needs to know which labels can appear so it can set them.
+	customServiceLabels := lo.Union(lo.Keys(cfg.HostDefault.ExtraLabels), lo.Keys(cfg.HostDefault.ServiceDefaults.ExtraLabels))
+	statusCollector := pollers.NewServiceStatusMetrics(customServiceLabels)
+	registry.MustRegister(statusCollector)
+
+	monitoredHosts := make([]*pollers.Host, 0, len(cfg.Hosts))
+	for _, hostCfg := range cfg.Hosts {
+		hostLog := zap.L().With(zap.String("hostname", hostCfg.Hostname))
+		if seenHosts[hostCfg.Hostname] {
+			hostLog.Warn("Discarding repeat configuration of same hostname")
+			continue
+		}
+		seenHosts[hostCfg.Hostname] = true
+		hostLog.Debug("Setting up poller for hostname")
+		host := pollers.NewHost(hostCfg)
+		statusCollector.AddPoller(host.Pollers...)
+		monitoredHosts = append(monitoredHosts, host)
+		registry.MustRegister(host)
+	}
+	return monitoredHosts
+}
+
+// startPolling starts the dispatcher, which polls each host as it comes
+// due, and queues every host for its first poll.
+func startPolling(cfg *config.Config, monitoredHosts []*pollers.Host) {
+	connectionLimiter := pollers.NewLimiter(cfg.Collector.MaxConnections)
+	hostQueue := make(chan *pollers.Host)
+	go func() {
+		for host := range hostQueue {
+			go host.Poll(connectionLimiter, hostQueue)
+		}
+	}()
+	go func() {
+		for _, host := range monitoredHosts {
+			hostQueue <- host
+		}
+	}()
+}
+
+// readBuildInfo returns the binary's build information. Tests replace it.
+var readBuildInfo = debug.ReadBuildInfo //nolint:gochecknoglobals
+
+// newRouter returns the web UI and metrics handler.
+func newRouter(telemetryPath string, gatherer prometheus.Gatherer, sanitizedCfg string, monitoredHosts []*pollers.Host) *httprouter.Router {
+	// The template is embedded, so it always compiles.
+	tmpl := amber.MustCompile(string(lo.Must(assets.Assets.ReadFile("web/templates/index.amber"))), amber.Options{
+		PrettyPrint:       true,
+		LineNumbers:       false,
+		VirtualFilesystem: nil,
+	})
+
 	router := httprouter.New()
-	router.Handler("GET", cfg.Web.TelemetryPath,
-		promhttp.HandlerFor(
-			prometheus.DefaultGatherer,
-			promhttp.HandlerOpts{
-				// Opt into OpenMetrics to support exemplars.
-				EnableOpenMetrics: true,
-			},
-		)) // Prometheus
+	router.Handler("GET", telemetryPath,
+		promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{
+			// Opt into OpenMetrics to support exemplars.
+			EnableOpenMetrics: true,
+		})) //nolint:exhaustruct
 	// Static asset handling
 	router.Handler("GET", "/static/*filepath",
-		http.FileServer(
-			http.FS(lo.Must(fs.Sub(assets.Assets, "web")))))
+		http.FileServer(http.FS(lo.Must(fs.Sub(assets.Assets, "web")))))
 
-	router.GET("/buildinfo", func(w http.ResponseWriter, r *http.Request, _ httprouter.Params) {
-		info, ok := debug.ReadBuildInfo()
+	router.GET("/buildinfo", func(w http.ResponseWriter, _ *http.Request, _ httprouter.Params) {
+		info, ok := readBuildInfo()
 		if !ok {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
 		}
-		buildInfoJson, err := json.Marshal(info)
-		if err != nil {
-			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(buildInfoJson)
+		// BuildInfo is plain data, so it always encodes.
+		_, _ = w.Write(lo.Must(json.Marshal(info)))
 	})
 
-	monitoredHosts := make([]*pollers.Host, 0, len(cfg.Hosts))
-	router.GET("/", func(w http.ResponseWriter, r *http.Request, _ httprouter.Params) {
+	router.GET("/", func(w http.ResponseWriter, _ *http.Request, _ httprouter.Params) {
 		data := struct {
 			Version       string
 			DisplayConfig string
@@ -171,102 +226,56 @@ func main() {
 			DisplayConfig: sanitizedCfg,
 			Hosts:         &monitoredHosts,
 		}
-		err := tmpl.Execute(w, &data)
-		if err != nil {
-			log.Error("Error rendering template", zap.Error(err))
+		if err := tmpl.Execute(w, &data); err != nil {
+			zap.L().Error("Error rendering template", zap.Error(err))
 		}
 	})
+	return router
+}
 
-	appLog.Info("Initialize the host pollers")
-
-	// We don't allow duplicate hosts, but also don't want to panic just due
-	// to a typo, so keep track and skip duplicates here.
-	seenHosts := make(map[string]bool)
-
-	// The status checker needs to know which labels can appear so it can set them.
-	customServiceLabels := lo.Union(lo.Keys(cfg.HostDefault.ExtraLabels), lo.Keys(cfg.HostDefault.ServiceDefaults.ExtraLabels))
-	statusCollecter := pollers.NewServiceStatusMetrics(customServiceLabels)
-	prometheus.MustRegister(statusCollecter)
-	realIdx := 0
-	for _, hostCfg := range cfg.Hosts {
-		hostLog := log.With(zap.String("hostname", hostCfg.Hostname))
-		hostLog.Debug("Setting up poller for hostname")
-		if _, ok := seenHosts[hostCfg.Hostname]; ok {
-			hostLog.Warn("Discarding repeat configuration of same hostname")
-			continue
-		}
-		host := pollers.NewHost(hostCfg)
-		// Add pollers to the status collector
-		statusCollecter.AddPoller(host.Pollers...)
-		monitoredHosts = append(monitoredHosts, host)
-		prometheus.MustRegister(host)
-
-		seenHosts[hostCfg.Hostname] = true
-		realIdx++
-	}
-
-	// This is the dispatcher. It is responsible for invoking the doPoll method
-	// of hosts.
-	connectionLimiter := pollers.NewLimiter(cfg.Collector.MaxConnections)
-	hostQueue := make(chan *pollers.Host)
-
-	appLog.Info("Starting host dispatcher")
-	go func() {
-		for host := range hostQueue {
-			go host.Poll(connectionLimiter, hostQueue)
-		}
-	}()
-
-	appLog.Info("Doing initial host dispatch")
-	go func() {
-		for _, host := range monitoredHosts {
-			log.Debug("Starting polling for hosts")
-			hostQueue <- host
-		}
-	}()
-
-	handler, err := auth.SetupAuthHandler(cfg.Web.Auth, router)
-	if err != nil {
-		appLog.Fatal("Failed while setting up authenticator handler", zap.Error(err))
-	}
-
+// waitForShutdown waits until ctx is done or a listener fails, closes the
+// listeners, and returns the exit code: 1 if a listener failed.
+func waitForShutdown(ctx context.Context, appLog *zap.Logger, listeners []net.Listener, errCh <-chan *multihttp.ListenerError) int {
 	webCtx, webCancel := context.WithCancel(ctx)
+	defer webCancel()
 
-	listeners, errCh, listenerErr := multihttp.Listen(listenAddresses(cfg.Web), handler)
-	if listenerErr != nil {
-		appLog.Fatal("Error setting up listeners", zap.Error(listenerErr))
-	}
-
-	// A listener failing while running is fatal too, but closes the others first.
-	var listenerFailed atomic.Bool
-	// Log errors from the listener
+	failed := make(chan struct{})
 	go func() {
-		listenerErrInfo := <-errCh
-		// On the first error, cancel the webCtx to shutdown
-		listenerFailed.Store(true)
+		listenerErr, ok := <-errCh
+		if !ok {
+			return
+		}
+		close(failed)
 		webCancel()
-		for {
+		for ok {
 			appLog.Error("Error from listener",
-				zap.Error(listenerErrInfo.Error),
-				zap.String("listener_addr", listenerErrInfo.Listener.Addr().String()))
+				zap.Error(listenerErr.Error),
+				zap.String("listener_addr", listenerErr.Listener.Addr().String()))
 			// Keep receiving the rest of the errors so we can log them
-			listenerErrInfo = <-errCh
+			listenerErr, ok = <-errCh
 		}
 	}()
 	<-webCtx.Done()
-	// Read this before closing the listeners: closing them may report errors too.
-	failed := listenerFailed.Load()
+
+	// Check this before closing the listeners: closing them may report
+	// errors too.
+	var listenerFailed bool
+	select {
+	case <-failed:
+		listenerFailed = true
+	default:
+	}
 	for _, listener := range listeners {
 		if err := listener.Close(); err != nil {
 			appLog.Warn("Error closing listener during shutdown", zap.Error(err))
 		}
 	}
-
-	if failed {
+	if listenerFailed {
 		appLog.Error("Exiting after a listener failed")
-		os.Exit(1)
+		return 1
 	}
 	appLog.Info("Exiting")
+	return 0
 }
 
 // listenAddresses returns the listen addresses with web.read_header_timeout
