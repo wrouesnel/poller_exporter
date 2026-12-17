@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -161,19 +162,16 @@ http_checks:
 // -race, this fails on any unsynchronised access.
 func TestHostPollWhileCollecting(t *testing.T) {
 	t.Parallel()
-	l, port := listen(t)
-	serve(t, l, func(c net.Conn) {
-		_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"))
-		_, _ = io.Copy(io.Discard, c)
-	})
+	port := echoServer(t)
+	webPort := httpServer(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "hello") }, nil)
 	h := loadHost(t, hostConfig(fmt.Sprintf(`
 basic_checks:
 - {name: tcp, proto: tcp, port: %[1]d, timeout: 1s}
 challenge_response_checks:
-- {name: banner, proto: tcp, port: %[1]d, timeout: 1s, response: HTTP}
+- {name: banner, proto: tcp, port: %[1]d, timeout: 1s, response: hello}
 http_checks:
-- {name: web, proto: tcp, port: %[1]d, timeout: 1s, response: hello}
-`, port)))
+- {name: web, proto: tcp, port: %[2]d, timeout: 1s, response: hello}
+`, port, webPort)))
 	collector := NewServiceStatusMetrics(nil)
 	collector.AddPoller(h.Pollers...)
 	reg := prometheus.NewPedanticRegistry()
@@ -272,5 +270,52 @@ basic_checks:
 	}
 	if v := value(t, gather(t, shut), "poller_service_port_open_boolean"); v != 0 {
 		t.Errorf("port_open %v, want 0", v)
+	}
+}
+
+// Extra labels from the host and the check label the check's metrics.
+func TestExtraLabels(t *testing.T) {
+	t.Parallel()
+	h := loadHost(t, `
+host_defaults:
+  extra_labels: {site: ""}
+  service_defaults:
+    extra_labels: {team: ""}
+hosts:
+- hostname: 127.0.0.1
+  disable_ping: true
+  extra_labels: {site: syd}
+  basic_checks: [{name: x, proto: tcp, port: 1, extra_labels: {team: ops}}]
+`)
+	labels := h.Pollers[0].Labels()
+	if labels["site"] != "syd" || labels["team"] != "ops" {
+		t.Errorf("labels %v", labels)
+	}
+	if got := labelValues(gather(t, h), "poller_host_resolvable_boolean", "site"); len(got) != 1 || got[0] != "syd" {
+		t.Errorf("host metric site labels %v", got)
+	}
+}
+
+// A host whose poll outlasts its poll frequency is requeued at once.
+func TestHostOverdue(t *testing.T) {
+	t.Parallel()
+	l, port := listen(t)
+	serve(t, l, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
+	h := loadHost(t, fmt.Sprintf(`
+hosts:
+- hostname: 127.0.0.1
+  disable_ping: true
+  poll_frequency: 1ms
+  challenge_response_checks: [{name: slow, proto: tcp, port: %d, timeout: 50ms, response: never}]
+`, port))
+	queue := make(chan *Host, 1)
+	start := time.Now()
+	h.Poll(NewLimiter(1), queue)
+	<-queue
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("requeued after %v", d)
+	}
+	if h.NextPoll() > 0 {
+		t.Errorf("NextPoll %v, want overdue", h.NextPoll())
 	}
 }

@@ -6,10 +6,9 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"sync"
 	"time"
-
-	"github.com/wrouesnel/poller_exporter/pkg/cachedconstants"
 
 	"github.com/wrouesnel/poller_exporter/pkg/config"
 
@@ -319,10 +318,6 @@ func (crs *ChallengeResponseService) Status() Status {
 	return crs.BasePoller.Status()
 }
 
-func (crs *ChallengeResponseService) PollerType() string {
-	return PollerTypeChallengeResponse
-}
-
 // Describe returns the Prometheus metrics description.
 func (crs *ChallengeResponseService) Describe(ch chan<- *prometheus.Desc) {
 	crs.ChallengeResponseMetricSet.Describe(ch)
@@ -396,16 +391,10 @@ func (crs *ChallengeResponseService) Poll() {
 // Challenge sends the challenge to the service connection, and returns in
 // Prometheus form the number of bytes and result.
 func (crs *ChallengeResponseService) Challenge(conn io.Writer) (float64, Status) {
-	var challenge []byte
-	switch {
-	case crs.config.ChallengeBinary != nil:
-		challenge = crs.config.ChallengeBinary
-	case crs.config.ChallengeString != nil:
+	// The binary challenge takes precedence. With neither, nothing is sent.
+	challenge := []byte(crs.config.ChallengeBinary)
+	if challenge == nil && crs.config.ChallengeString != nil {
 		challenge = []byte(*crs.config.ChallengeString)
-	default:
-		// this normally shouldn't happen, but this function cannot return an
-		// error so we must send something.
-		challenge = []byte("")
 	}
 
 	challengeBytes, err := conn.Write(challenge)
@@ -437,7 +426,7 @@ func TryReadMatch(conn io.Reader, config *config.ChallengeResponseConfig) (Statu
 	}
 
 	var allBytes []byte
-	readBuf := make([]byte, cachedconstants.PageSize())
+	readBuf := make([]byte, os.Getpagesize())
 	var serviceResponseTTB time.Duration
 	startWaitTFB := time.Now()
 

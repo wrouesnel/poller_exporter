@@ -82,11 +82,6 @@ func (p *PollConnection) wrap(conn net.Conn) *PollConnection {
 	}
 }
 
-// Deadline is the timeout set when the connection was originally opened.
-func (p *PollConnection) Deadline() time.Time {
-	return p.deadline
-}
-
 func (p *PollConnection) Context() context.Context {
 	return p.ctx
 }

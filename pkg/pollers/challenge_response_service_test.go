@@ -214,3 +214,45 @@ challenge_response_checks:
 		t.Errorf("responsive %v, want NaN with no connection", v)
 	}
 }
+
+// A check that only sends reports whether it could; one that neither sends
+// nor reads reports whether it connected.
+func TestChallengeResponseServiceWithoutResponse(t *testing.T) {
+	t.Parallel()
+	got := make(chan []byte, 1)
+	l, port := listen(t)
+	serve(t, l, func(c net.Conn) {
+		b, _ := io.ReadAll(c)
+		got <- b
+	})
+
+	h := loadHost(t, hostConfig(fmt.Sprintf(`
+challenge_response_checks:
+- {name: send, proto: tcp, port: %[1]d, timeout: 1s, challenge_b64: AP8B}
+- {name: connect, proto: tcp, port: %[1]d, timeout: 1s}
+`, port)))
+	send, connect := h.Pollers[0], h.Pollers[1]
+
+	send.Poll()
+	if send.Status() != PollStatusSuccess {
+		t.Errorf("send: status %v, want success", send.Status())
+	}
+	if b := <-got; string(b) != "\x00\xff\x01" {
+		t.Errorf("sent %q, want the binary challenge", b)
+	}
+	mfs := gather(t, send)
+	if v := value(t, mfs, "poller_service_response_success_boolean"); !math.IsNaN(v) {
+		t.Errorf("send: response matched %v, want NaN", v)
+	}
+
+	connect.Poll()
+	if connect.Status() != PollStatusSuccess {
+		t.Errorf("connect: status %v, want success", connect.Status())
+	}
+	if b := <-got; len(b) != 0 {
+		t.Errorf("connect: sent %q, want nothing", b)
+	}
+	if v := value(t, gather(t, connect), "poller_service_writeable_boolean"); !math.IsNaN(v) {
+		t.Errorf("connect: writeable %v, want NaN", v)
+	}
+}

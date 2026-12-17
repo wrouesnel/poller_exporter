@@ -214,3 +214,65 @@ func TestTLSServiceHandshakeFailureClosesConnection(t *testing.T) {
 		t.Fatal("poller never closed the connection")
 	}
 }
+
+// A server sending its intermediate along with its certificate verifies
+// against the root alone.
+func TestTLSServiceIntermediateChain(t *testing.T) {
+	t.Parallel()
+	root := newTestCA(t)
+	cert := root.intermediate(t).chain(t, "server.test", "server.test")
+	port := tlsServer(t, func() tls.Certificate { return cert })
+
+	p := loadHost(t, tlsCheck(port, fmt.Sprintf("tls_sni_name: server.test\ntls_cacerts: [%s]", root.pem))).Pollers[0]
+	p.Poll()
+	if p.Status() != PollStatusSuccess {
+		t.Errorf("status %v, want success", p.Status())
+	}
+}
+
+// With no tls_sni_name, a host given by name is verified, and sent SNI, as
+// that name.
+func TestTLSServiceSNIFromHostname(t *testing.T) {
+	t.Parallel()
+	ca := newTestCA(t)
+	cert := ca.leaf(t, "localhost", "localhost")
+	sni := make(chan string, 1)
+	l, port := listen(t)
+	serve(t, l, func(c net.Conn) {
+		tc := tls.Server(c, &tls.Config{
+			GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				sni <- hello.ServerName
+				return &cert, nil
+			},
+			MinVersion: tls.VersionTLS12,
+		})
+		if tc.Handshake() == nil {
+			_, _ = io.Copy(io.Discard, tc)
+		}
+	})
+
+	p := loadHost(t, fmt.Sprintf(`
+hosts:
+- hostname: localhost
+  disable_ping: true
+  basic_checks: [{name: tls, proto: tcp, port: %d, timeout: 2s, tls_enable: true, tls_cacerts: [%s]}]
+`, port, ca.pem)).Pollers[0]
+	p.Poll()
+	if got := <-sni; got != "localhost" {
+		t.Errorf("SNI %q, want localhost", got)
+	}
+	if p.Status() != PollStatusSuccess {
+		t.Errorf("status %v, want success", p.Status())
+	}
+}
+
+func TestTLSServiceClosedPort(t *testing.T) {
+	t.Parallel()
+	l, port := listen(t)
+	_ = l.Close()
+	p := loadHost(t, tlsCheck(port, "")).Pollers[0]
+	p.Poll()
+	if p.Status() != PollStatusFailed {
+		t.Errorf("status %v, want failed", p.Status())
+	}
+}

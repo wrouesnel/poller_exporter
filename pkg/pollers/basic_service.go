@@ -246,9 +246,11 @@ func (s *BasicService) dialAndScrape() (*PollConnection, error) {
 		return nil, errors.Wrap(err, "dialAndScrape failed")
 	}
 
-	// Set connection deadline
+	// Without a deadline, a silent service would hold the poll forever.
 	if err := conn.SetDeadline(deadline); err != nil {
-		l.Error("Error setting deadline for connection", zap.Error(err))
+		_ = conn.Close()
+		ctxCancel()
+		return nil, errors.Wrap(err, "dialAndScrape: setting the connection deadline failed")
 	}
 
 	return &PollConnection{
@@ -294,11 +296,7 @@ func (s *BasicService) dialer() (proxy.ContextDialer, error) {
 }
 
 func (s *BasicService) log() *zap.Logger {
-	l := zap.L()
-	if s.host != nil {
-		return s.host.log()
-	}
-	return l.With(zap.String("logger_note", "no host"))
+	return s.host.log()
 }
 
 // LogFields returns a description of this poller as zap logging fields.

@@ -221,3 +221,39 @@ hosts:
 func certPEM(cert tls.Certificate) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))
 }
+
+// intermediate issues an intermediate CA under ca.
+func (ca *testCA) intermediate(t *testing.T) *testCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "test intermediate"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testCA{cert: cert, key: key}
+}
+
+// chain issues a leaf under the intermediate and returns it with the
+// intermediate appended, as a server sends it.
+func (ca *testCA) chain(t *testing.T, cn string, dnsNames ...string) tls.Certificate {
+	t.Helper()
+	leaf := ca.leaf(t, cn, dnsNames...)
+	leaf.Certificate = append(leaf.Certificate, ca.cert.Raw)
+	return leaf
+}

@@ -273,16 +273,20 @@ func (hs *HTTPService) Poll() {
 
 	// Get the URL
 	var url url.URL
+	var hostHeader string
 	if hs.config.URL.URL != nil {
 		url = *hs.config.URL.URL
 		// This is deliberate - the Go library will "helpfully" re-establish
 		// the connection if TLS wasn't already on the connection - which we don't want.
 		url.Scheme = "http"
+		hostHeader = url.Host
 	} else {
 		l.Debug("Using default URL for HTTP poller")
-		// Build a default URL from the hostname.
-		url.Host = hs.Host().Hostname
+		// Build a default URL from the hostname and port, so relative
+		// redirects stay on the port. The Host header is the bare hostname.
+		url.Host = net.JoinHostPort(hs.Host().Hostname, fmt.Sprintf("%d", hs.Port()))
 		url.Scheme = "http"
+		hostHeader = hs.Host().Hostname
 	}
 
 	l = l.With(zap.String("uri", url.String()))
@@ -328,7 +332,7 @@ func (hs *HTTPService) Poll() {
 		URL:    &url,
 		Header: headers,
 		Body:   bodyWriter,
-		Host:   url.Host,
+		Host:   hostHeader,
 	}).WithContext(conn.Context())
 
 	if authCfg := hs.config.RequestAuth.BasicAuth; authCfg != nil {
@@ -432,12 +436,15 @@ func NewHTTPClient(conn *PollConnection, enableRedirects bool, maxRedirects int6
 			// PollConnection implements net.Conn but carries a deadline through
 			// for us to dial new connections with.
 			newConn, err := clientDialer.DialContext(ctx, network, addr)
-			if newConn != nil {
-				if derr := newConn.SetDeadline(conn.deadline); derr != nil {
-					l.Error("Error setting deadline on new connction for HTTP transport", zap.Error(err))
-				}
+			if err != nil {
+				return nil, err //nolint:wrapcheck
 			}
-			return newConn, err //nolint:wrapcheck
+			if err := newConn.SetDeadline(conn.deadline); err != nil {
+				l.Debug("Error setting deadline on new connection for HTTP transport", zap.Error(err))
+				_ = newConn.Close()
+				return nil, err //nolint:wrapcheck
+			}
+			return newConn, nil
 		}
 		connectionUsed.Store(true)
 		return conn, nil
@@ -458,7 +465,7 @@ func NewHTTPClient(conn *PollConnection, enableRedirects bool, maxRedirects int6
 		// Start by invoking the underlying connection
 		conn, err := dialContextFn(ctx, network, addr)
 		if err != nil {
-			return conn, err
+			return nil, err
 		}
 
 		// Now do the TLS setup

@@ -361,3 +361,144 @@ auth:
 		t.Error("same-host redirect lost its credentials")
 	}
 }
+
+func TestHTTPServiceClosedPort(t *testing.T) {
+	t.Parallel()
+	l, port := listen(t)
+	_ = l.Close()
+	p := loadHost(t, httpCheck(port, "")).Pollers[0]
+	p.Poll()
+	if p.Status() != PollStatusFailed {
+		t.Errorf("status %v, want failed", p.Status())
+	}
+	mfs := gather(t, p)
+	if v := value(t, mfs, "poller_service_http_response_received_bool"); v != 0 {
+		t.Errorf("response_received %v, want 0", v)
+	}
+	// No request was made, so none is counted.
+	if v := counterByResult(mfs, "poller_service_http_response_result_total", MetricLabelFailed); v != 0 {
+		t.Errorf("http_response_result_total{failed} %v, want 0", v)
+	}
+	if v := value(t, mfs, "poller_service_port_open_boolean"); v != 0 {
+		t.Errorf("port_open %v, want 0", v)
+	}
+}
+
+// challenge_b64 is sent as the request body.
+func TestHTTPServiceBinaryBody(t *testing.T) {
+	t.Parallel()
+	body := make(chan []byte, 1)
+	port := httpServer(t, func(_ http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		body <- b
+	}, nil)
+	p := loadHost(t, httpCheck(port, "verb: PUT\nchallenge_b64: AP8B")).Pollers[0]
+	p.Poll()
+	if got := <-body; string(got) != "\x00\xff\x01" {
+		t.Errorf("body %q, want 00 ff 01", got)
+	}
+}
+
+// Redirects to other TLS endpoints are checked like the first: they must
+// handshake, verify (unless tls_verify_fail_ok) and match any pin.
+func TestHTTPSRedirectChecks(t *testing.T) {
+	t.Parallel()
+	root := newTestCA(t)
+	good := root.intermediate(t).chain(t, "server.test", "server.test", "localhost")
+	untrusted := newTestCA(t).leaf(t, "localhost", "localhost")
+	ok := func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }
+
+	goodPort := httpServer(t, ok, &good)
+	untrustedPort := httpServer(t, ok, &untrusted)
+	plainPort := httpServer(t, ok, nil)
+	closed, closedPort := listen(t)
+	_ = closed.Close()
+
+	// The redirect target is named, so it gets SNI and verification by name.
+	sni := make(chan string, 8)
+	l, sniPort := listen(t)
+	sniSrv := &http.Server{Handler: http.HandlerFunc(ok), ReadHeaderTimeout: 5 * time.Second, TLSConfig: &tls.Config{
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			sni <- hello.ServerName
+			return &good, nil
+		},
+		MinVersion: tls.VersionTLS12,
+	}}
+	go func() { _ = sniSrv.ServeTLS(l, "", "") }()
+	t.Cleanup(func() { _ = sniSrv.Close() })
+
+	target := map[string]string{
+		"good":      fmt.Sprintf("https://127.0.0.1:%d/", goodPort),
+		"untrusted": fmt.Sprintf("https://localhost:%d/", untrustedPort),
+		"plain":     fmt.Sprintf("https://127.0.0.1:%d/", plainPort),
+		"closed":    fmt.Sprintf("https://127.0.0.1:%d/", closedPort),
+		"named":     fmt.Sprintf("https://localhost:%d/", sniPort),
+	}
+	start := httpServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target[r.URL.Query().Get("to")], http.StatusFound)
+	}, &good)
+
+	pin := certPEM(good)
+	cases := []struct {
+		to, extra string
+		want      Status
+	}{
+		{"good", "", PollStatusSuccess},
+		{"named", "", PollStatusSuccess},
+		{"untrusted", "", PollStatusFailed},
+		{"untrusted", "tls_verify_fail_ok: true", PollStatusSuccess},
+		{"plain", "", PollStatusFailed},
+		{"closed", "", PollStatusFailed},
+		{"good", "tls_verify_fail_ok: true\ntls_certificate_pin:\n- |\n" + indent(pin, 2), PollStatusSuccess},
+		{"untrusted", "tls_verify_fail_ok: true\ntls_certificate_pin:\n- |\n" + indent(pin, 2), PollStatusFailed},
+	}
+	for _, tc := range cases {
+		p := loadHost(t, httpCheck(start, fmt.Sprintf(`
+url: https://127.0.0.1:%d/?to=%s
+tls_enable: true
+tls_sni_name: server.test
+tls_cacerts: [%s]
+http_enable_redirects: true
+response: ok
+%s
+`, start, tc.to, root.pem, tc.extra))).Pollers[0]
+		p.Poll()
+		if p.Status() != tc.want {
+			t.Errorf("redirect to %s (%q): status %v, want %v", tc.to, tc.extra, p.Status(), tc.want)
+		}
+	}
+	if got := <-sni; got != "localhost" {
+		t.Errorf("redirect to localhost sent SNI %q", got)
+	}
+}
+
+// Without a url, requests go to the check's host and port, with the bare
+// hostname as Host, and relative redirects stay on that port.
+func TestHTTPDefaultURL(t *testing.T) {
+	t.Parallel()
+	var seen requestLog
+	port := httpServer(t, func(w http.ResponseWriter, r *http.Request) {
+		seen.add(r)
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/next", http.StatusFound)
+			return
+		}
+		_, _ = io.WriteString(w, "landed")
+	}, nil)
+
+	p := loadHost(t, httpCheck(port, "http_enable_redirects: true\nresponse: landed")).Pollers[0]
+	p.Poll()
+	if p.Status() != PollStatusSuccess {
+		t.Errorf("status %v, want success", p.Status())
+	}
+	reqs := seen.all()
+	if len(reqs) != 2 {
+		t.Fatalf("server saw %d requests, want 2", len(reqs))
+	}
+	if reqs[0].Host != "127.0.0.1" {
+		t.Errorf("Host %q, want 127.0.0.1", reqs[0].Host)
+	}
+	if reqs[1].URL.Path != "/next" {
+		t.Errorf("redirect went to %s", reqs[1].URL.Path)
+	}
+}
