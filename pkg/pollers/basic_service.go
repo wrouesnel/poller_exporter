@@ -242,9 +242,10 @@ func (s *BasicService) dialAndScrape() (*PollConnection, error) {
 		l.Debug("Direct connection")
 		proxyDialer = proxy.Direct
 	default:
-		l.Debug("Explicit proxy configured", zap.String("proxy", s.config.Proxy))
 		// config has already checked this URL and we don't want to overdesign it
 		proxyURL := lo.Must(url.Parse(s.config.Proxy))
+		proxyURL = withProxyAuth(proxyURL, s.config.ProxyAuth)
+		l.Debug("Explicit proxy configured", zap.String("proxy", proxyURL.Redacted()))
 		// proxy package handles default specification
 		proxyDialer = lo.Must(proxy.FromURL(proxyURL, proxy.Direct))
 	}
@@ -295,4 +296,19 @@ func (s *BasicService) LogFields() []zap.Field {
 		zap.Uint64("port", s.Port()),
 		zap.String("hostname", s.host.Hostname),
 	}
+}
+
+// withProxyAuth returns the proxy URL with the credentials of proxy_auth, if
+// it sets a username; they take the place of any in the URL itself.
+func withProxyAuth(proxyURL *url.URL, proxyAuth *config.BasicAuthConfig) *url.URL {
+	if proxyAuth == nil || proxyAuth.Username == "" {
+		return proxyURL
+	}
+	withAuth := *proxyURL
+	if proxyAuth.Password == "" {
+		withAuth.User = url.User(proxyAuth.Username)
+	} else {
+		withAuth.User = url.UserPassword(proxyAuth.Username, proxyAuth.Password)
+	}
+	return &withAuth
 }

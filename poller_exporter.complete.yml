@@ -64,6 +64,9 @@ host_defaults:
     # Otherwise, a proxy URL may be provided directly.
     proxy: environment
     # proxy_auth, if specified, configures authentication for a proxy server.
+    # It applies to a proxy URL set here, in place of any user:password in the
+    # URL itself; with "environment" or "direct" it does nothing, so put the
+    # credentials in the all_proxy URL instead.
     proxy_auth:
       username:
       password:
