@@ -107,13 +107,16 @@ func LoadAndSanitizeConfig(configData []byte) (string, error) {
 
 // Load loads a configuration file from the supplied bytes.
 //
-//nolint:forcetypeassert,funlen,cyclop,gocognit
+//nolint:funlen,cyclop,gocognit
 func Load(configData []byte) (*Config, error) {
 	defaultMap := loadDefaultConfigMap()
 	configMap, err := loadConfigMap(configData)
 	if err != nil {
 		return nil, errors.Wrap(err, "Load: failed")
 	}
+
+	// An empty section means its defaults, as a missing one does.
+	dropNilValues(configMap)
 
 	// Merge default configuration into the configMap
 	configMapMerge(defaultMap, configMap)
@@ -129,35 +132,38 @@ func Load(configData []byte) (*Config, error) {
 		return nil, errors.Wrap(err, "Load: config map decoding failed")
 	}
 
-	// Merge host defaults to all hosts
-	hostDefaults := configMap["host_defaults"].(map[string]interface{})
-	for _, hostIntf := range configMap["hosts"].([]interface{}) {
-		host := hostIntf.(map[string]interface{})
-		configMapMerge(hostDefaults, host)
+	// Merge host defaults to all hosts, and host service defaults to all
+	// services. The first decode has checked the types, so the errors here
+	// are only a guard.
+	hostDefaults, err := asMap(configMap["host_defaults"], "host_defaults")
+	if err != nil {
+		return nil, err
 	}
-
-	// Merge host service defaults to all services
-	for _, hostIntf := range configMap["hosts"].([]interface{}) {
-		host := hostIntf.(map[string]interface{})
-		hostServiceDefaults := host["service_defaults"].(map[string]interface{})
-
-		if _, ok := host["basic_checks"]; ok {
-			for _, serviceIntf := range host["basic_checks"].([]interface{}) {
-				service := serviceIntf.(map[string]interface{})
-				configMapMerge(hostServiceDefaults, service)
-			}
+	hosts, err := asList(configMap["hosts"], "hosts")
+	if err != nil {
+		return nil, err
+	}
+	for _, hostIntf := range hosts {
+		host, err := asMap(hostIntf, "hosts entry")
+		if err != nil {
+			return nil, err
 		}
+		configMapMerge(hostDefaults, host)
 
-		if _, ok := host["challenge_response_checks"]; ok {
-			for _, serviceIntf := range host["challenge_response_checks"].([]interface{}) {
-				service := serviceIntf.(map[string]interface{})
-				configMapMerge(hostServiceDefaults, service)
-			}
+		hostServiceDefaults, err := asMap(host["service_defaults"], "service_defaults")
+		if err != nil {
+			return nil, err
 		}
-
-		if _, ok := host["http_checks"]; ok {
-			for _, serviceIntf := range host["http_checks"].([]interface{}) {
-				service := serviceIntf.(map[string]interface{})
+		for _, checkType := range []string{"basic_checks", "challenge_response_checks", "http_checks"} {
+			services, err := asList(host[checkType], checkType)
+			if err != nil {
+				return nil, err
+			}
+			for _, serviceIntf := range services {
+				service, err := asMap(serviceIntf, checkType+" entry")
+				if err != nil {
+					return nil, err
+				}
 				configMapMerge(hostServiceDefaults, service)
 			}
 		}
@@ -228,6 +234,10 @@ func Load(configData []byte) (*Config, error) {
 				return nil, errors.Wrapf(ErrInconsistentLabels, "Load: undefined labels found for host: %v", host.Hostname)
 			}
 		}
+	}
+
+	if err := validate(cfg); err != nil {
+		return nil, errors.Wrap(err, "Load")
 	}
 
 	return cfg, nil

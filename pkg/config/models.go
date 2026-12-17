@@ -46,6 +46,9 @@ func (hsr *HTTPStatusRange) FromString(ranges string) error {
 	for _, v := range fields {
 		code, err := strconv.ParseInt(v, HTTPStatusRangeBase, HTTPStatusRangeBitSize)
 		if err == nil {
+			if err := validStatusCode(code); err != nil {
+				return err
+			}
 			statusCodes = append(statusCodes, int(code))
 			continue
 		}
@@ -65,6 +68,13 @@ func (hsr *HTTPStatusRange) FromString(ranges string) error {
 			return errors.Wrapf(err, "HTTPStatusRange.FromString failed: endCode: %s", v)
 		}
 
+		if err := validStatusCode(startCode); err != nil {
+			return err
+		}
+		if err := validStatusCode(endCode); err != nil {
+			return err
+		}
+
 		// Loop over the codes in sequential order
 		if startCode < endCode {
 			for i := startCode; i < endCode+1; i++ {
@@ -79,6 +89,15 @@ func (hsr *HTTPStatusRange) FromString(ranges string) error {
 
 	for _, v := range statusCodes {
 		(*hsr)[v] = true
+	}
+	return nil
+}
+
+// validStatusCode bounds status codes to three digits, which is what HTTP
+// allows, and keeps a mistyped range from allocating millions of entries.
+func validStatusCode(code int64) error {
+	if code < 100 || code > 999 {
+		return errors.Errorf("HTTPStatusRange.FromString: status code %d is not a 3-digit HTTP status", code)
 	}
 	return nil
 }
@@ -467,28 +486,4 @@ func (ipn *IPNetwork) UnmarshalYAML(unmarshal func(interface{}) error) error {
 
 func (ipn IPNetwork) MarshalYAML() (interface{}, error) {
 	return ipn.String(), nil
-}
-
-// ProxyURL is a custom type to validate roxy specifications.
-type ProxyURL string
-
-// UnmarshalText implements encoding.UnmarshalText.
-func (p *ProxyURL) UnmarshalText(text []byte) error {
-	s := string(text)
-	if _, err := url.Parse(s); err != nil {
-		*p = ProxyURL(s)
-		return errors.Wrapf(err, "ProxyURL UnmarshalText")
-	}
-	switch s {
-	case ProxyDirect, ProxyEnvironment:
-		*p = ProxyURL(s)
-		return nil
-	default:
-		return nil
-	}
-}
-
-// UnmarshalText MarshalText encoding.UnmarshalText.
-func (p *ProxyURL) MarshalText() ([]byte, error) {
-	return []byte(*p), nil
 }
