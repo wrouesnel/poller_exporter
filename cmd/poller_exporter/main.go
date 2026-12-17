@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/samber/lo"
@@ -147,10 +148,12 @@ func main() {
 		info, ok := debug.ReadBuildInfo()
 		if !ok {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
 		}
 		buildInfoJson, err := json.Marshal(info)
 		if err != nil {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(buildInfoJson)
@@ -223,7 +226,7 @@ func main() {
 
 	handler, err := auth.SetupAuthHandler(cfg.Web.Auth, router)
 	if err != nil {
-		appLog.Error("Failed while setting up authenticator handler", zap.Error(err))
+		appLog.Fatal("Failed while setting up authenticator handler", zap.Error(err))
 	}
 
 	webCtx, webCancel := context.WithCancel(ctx)
@@ -232,14 +235,16 @@ func main() {
 		return t.String()
 	}), handler)
 	if listenerErr != nil {
-		appLog.Error("Error setting up listeners", zap.Error(listenerErr))
-		webCancel()
+		appLog.Fatal("Error setting up listeners", zap.Error(listenerErr))
 	}
 
+	// A listener failing while running is fatal too, but closes the others first.
+	var listenerFailed atomic.Bool
 	// Log errors from the listener
 	go func() {
 		listenerErrInfo := <-errCh
 		// On the first error, cancel the webCtx to shutdown
+		listenerFailed.Store(true)
 		webCancel()
 		for {
 			appLog.Error("Error from listener",
@@ -250,11 +255,17 @@ func main() {
 		}
 	}()
 	<-webCtx.Done()
+	// Read this before closing the listeners: closing them may report errors too.
+	failed := listenerFailed.Load()
 	for _, listener := range listeners {
 		if err := listener.Close(); err != nil {
 			appLog.Warn("Error closing listener during shutdown", zap.Error(err))
 		}
 	}
 
+	if failed {
+		appLog.Error("Exiting after a listener failed")
+		os.Exit(1)
+	}
 	appLog.Info("Exiting")
 }
