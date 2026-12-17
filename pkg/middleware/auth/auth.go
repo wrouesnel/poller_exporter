@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/subtle"
 	"net/http"
 
 	"github.com/pkg/errors"
@@ -14,20 +15,27 @@ import (
 )
 
 var (
-	ErrInvalidUser        = errors.New("Invalid user")
-	ErrInvalidCredentials = errors.New("Invalid credentials")
+	ErrInvalidUser         = errors.New("Invalid user")
+	ErrInvalidCredentials  = errors.New("Invalid credentials")
+	ErrNoUsableCredentials = errors.New("basic auth is configured but no credential has a password")
 )
 
 // basicValidator generates a basic auth validator function from the supplied map.
 //
 //nolint:unparam
-func basicValidator(userMap map[string]map[string]struct{}) (basic.AuthenticateFunc, error) {
+func basicValidator(userMap map[string][]string) (basic.AuthenticateFunc, error) {
 	return func(ctx context.Context, r *http.Request, username, password string) (auth.Info, error) {
 		storedPasswords, ok := userMap[username]
 		if !ok {
 			return nil, ErrInvalidUser
 		}
-		if _, ok = storedPasswords[password]; ok {
+		// Compare against every stored password in constant time, so the
+		// response time doesn't reveal how much of a password matched.
+		matched := 0
+		for _, stored := range storedPasswords {
+			matched |= subtle.ConstantTimeCompare([]byte(stored), []byte(password))
+		}
+		if matched == 1 {
 			return auth.NewDefaultUser(username, username, nil, nil), nil
 		}
 		return nil, ErrInvalidCredentials
@@ -54,12 +62,18 @@ func SetupAuthHandler(config *config.AuthConfig, next http.Handler) (http.Handle
 	}
 
 	l.Info("Configuring basic authentication")
-	authMap := map[string]map[string]struct{}{}
+	authMap := map[string][]string{}
 	for _, credential := range config.BasicAuthCredentials {
-		if _, ok := authMap[credential.Username]; !ok {
-			authMap[credential.Username] = make(map[string]struct{})
+		// A credential without a password is ignored, as documented: it would
+		// otherwise accept an empty password.
+		if credential.Password == "" {
+			l.Warn("Ignoring basic auth credential with no password", zap.String("username", credential.Username))
+			continue
 		}
-		authMap[credential.Username][credential.Password] = struct{}{}
+		authMap[credential.Username] = append(authMap[credential.Username], credential.Password)
+	}
+	if len(authMap) == 0 {
+		return nil, ErrNoUsableCredentials
 	}
 
 	validator, err := basicValidator(authMap)

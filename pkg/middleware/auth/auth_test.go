@@ -1,6 +1,7 @@
 package auth_test
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -19,6 +20,7 @@ func TestBasicAuth(t *testing.T) {
 		BasicAuthCredentials: []config.BasicAuthConfig{
 			{Username: "admin", Password: "first"},
 			{Username: "admin", Password: "second"},
+			{Username: "nopass"},
 		},
 	}, next)
 	if err != nil {
@@ -37,6 +39,11 @@ func TestBasicAuth(t *testing.T) {
 		{name: "wrong password", username: "admin", password: "wrong", want: http.StatusUnauthorized},
 		{name: "first password", username: "admin", password: "first", want: http.StatusOK},
 		{name: "second password", username: "admin", password: "second", want: http.StatusOK},
+		{name: "prefix of a password", username: "admin", password: "firs", want: http.StatusUnauthorized},
+		{name: "empty password", username: "admin", password: "", want: http.StatusUnauthorized},
+		// A credential with no password is ignored, so it can't log in with
+		// an empty password.
+		{name: "passwordless credential", username: "nopass", password: "", want: http.StatusUnauthorized},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -54,6 +61,17 @@ func TestBasicAuth(t *testing.T) {
 				t.Errorf("401 without a WWW-Authenticate header")
 			}
 		})
+	}
+}
+
+func TestNoUsableCredentials(t *testing.T) {
+	t.Parallel()
+
+	_, err := auth.SetupAuthHandler(&config.AuthConfig{
+		BasicAuthCredentials: []config.BasicAuthConfig{{Username: "nopass"}},
+	}, http.NotFoundHandler())
+	if !errors.Is(err, auth.ErrNoUsableCredentials) {
+		t.Errorf("err = %v, want ErrNoUsableCredentials", err)
 	}
 }
 
