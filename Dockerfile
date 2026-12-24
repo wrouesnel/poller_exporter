@@ -3,7 +3,7 @@
 # builds don't run the Go toolchain under emulation. The image is Docker Hub's
 # golang, through mirror.gcr.io, as Docker Hub rate-limits CI's anonymous pulls.
 # Pinned by digest as well as tag; Dependabot updates both.
-FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS build
 
 ARG TARGETOS
 ARG TARGETARCH
