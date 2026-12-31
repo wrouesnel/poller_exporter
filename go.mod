@@ -10,11 +10,11 @@ require (
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
-	github.com/prometheus/common v0.74.0
+	github.com/prometheus/common v0.75.0
 	github.com/samber/lo v1.53.0
 	github.com/shaj13/go-guardian/v2 v2.11.6
 	github.com/wrouesnel/go.connect-proxy-scheme v0.1.0
-	github.com/wrouesnel/golang-template v0.1.1-0.20261217005050-df3b7c87faa7
+	github.com/wrouesnel/golang-template v0.1.2
 	github.com/wrouesnel/multihttp v1.1.1
 	go.uber.org/atomic v1.12.0
 	go.uber.org/zap v1.28.0
